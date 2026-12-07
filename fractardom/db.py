@@ -1,0 +1,885 @@
+"""Per-game SQLite database management for Fractardom."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import re
+import sqlite3
+import uuid
+from collections.abc import Iterator
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_SAVES_DIR = Path(__file__).resolve().parent.parent / "saves"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def ability_modifier(score: int) -> int:
+    return math.floor((score - 10) / 2)
+
+
+def sanitize_game_id(name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip().lower()).strip("_")
+    slug = slug[:36] or "campagne"
+    suffix = uuid.uuid4().hex[:6]
+    return f"{slug}_{suffix}"
+
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS game_meta (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'fr',
+    turn_number INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'exploration',
+    llm_provider TEXT NOT NULL DEFAULT 'ollama',
+    llm_model TEXT NOT NULL DEFAULT 'llama3.1',
+    llm_base_url TEXT NOT NULL DEFAULT 'http://localhost:11434',
+    lore_intro TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS environment_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    region TEXT NOT NULL,
+    location_name TEXT NOT NULL,
+    location_description TEXT NOT NULL,
+    weather TEXT NOT NULL,
+    time_of_day TEXT NOT NULL,
+    day_number INTEGER NOT NULL DEFAULT 1,
+    danger_level INTEGER NOT NULL DEFAULT 1,
+    active_quests_json TEXT NOT NULL DEFAULT '[]',
+    world_flags_json TEXT NOT NULL DEFAULT '{}',
+    nearby_exits_json TEXT NOT NULL DEFAULT '[]',
+    notable_features_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS characters (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('player', 'companion', 'enemy', 'npc')),
+    race TEXT NOT NULL DEFAULT 'Humain',
+    char_class TEXT NOT NULL DEFAULT 'Aventurier',
+    level INTEGER NOT NULL DEFAULT 1,
+    xp INTEGER NOT NULL DEFAULT 0,
+    hp INTEGER NOT NULL,
+    max_hp INTEGER NOT NULL,
+    temp_hp INTEGER NOT NULL DEFAULT 0,
+    base_ac INTEGER NOT NULL DEFAULT 10,
+    ac INTEGER NOT NULL DEFAULT 10,
+    initiative_bonus INTEGER NOT NULL DEFAULT 0,
+    speed INTEGER NOT NULL DEFAULT 30,
+    str_stat INTEGER NOT NULL DEFAULT 10,
+    dex_stat INTEGER NOT NULL DEFAULT 10,
+    con_stat INTEGER NOT NULL DEFAULT 10,
+    int_stat INTEGER NOT NULL DEFAULT 10,
+    wis_stat INTEGER NOT NULL DEFAULT 10,
+    cha_stat INTEGER NOT NULL DEFAULT 10,
+    proficiency_bonus INTEGER NOT NULL DEFAULT 2,
+    gold INTEGER NOT NULL DEFAULT 0,
+    status_effects_json TEXT NOT NULL DEFAULT '[]',
+    personality TEXT NOT NULL DEFAULT '',
+    backstory TEXT NOT NULL DEFAULT '',
+    loyalty INTEGER NOT NULL DEFAULT 75,
+    is_alive INTEGER NOT NULL DEFAULT 1,
+    is_in_party INTEGER NOT NULL DEFAULT 1,
+    portrait_icon TEXT NOT NULL DEFAULT '⚔️',
+    ability_name TEXT NOT NULL DEFAULT '',
+    ability_description TEXT NOT NULL DEFAULT '',
+    ability_key TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS inventory_items (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    item_type TEXT NOT NULL CHECK (item_type IN ('weapon', 'armor', 'shield', 'consumable', 'relic', 'misc')),
+    description TEXT NOT NULL DEFAULT '',
+    quantity INTEGER NOT NULL DEFAULT 1,
+    equipped INTEGER NOT NULL DEFAULT 0,
+    damage_dice TEXT NOT NULL DEFAULT '',
+    damage_type TEXT NOT NULL DEFAULT '',
+    attack_stat TEXT NOT NULL DEFAULT 'str',
+    attack_bonus INTEGER NOT NULL DEFAULT 0,
+    ac_bonus INTEGER NOT NULL DEFAULT 0,
+    armor_base_ac INTEGER NOT NULL DEFAULT 0,
+    armor_dex_cap INTEGER NOT NULL DEFAULT 99,
+    heal_dice TEXT NOT NULL DEFAULT '',
+    value_gold INTEGER NOT NULL DEFAULT 0,
+    properties_json TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY (owner_id) REFERENCES characters(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS combat_sessions (
+    id TEXT PRIMARY KEY,
+    started_turn INTEGER NOT NULL,
+    ended_turn INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('active', 'victory', 'defeat', 'fled')),
+    round_number INTEGER NOT NULL DEFAULT 1,
+    current_turn_index INTEGER NOT NULL DEFAULT 0,
+    initiative_order_json TEXT NOT NULL DEFAULT '[]',
+    enemy_ids_json TEXT NOT NULL DEFAULT '[]',
+    combat_log_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS history_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_number INTEGER NOT NULL,
+    timestamp TEXT NOT NULL,
+    entry_type TEXT NOT NULL,
+    actor_name TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    mechanical_data_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_inventory_owner ON inventory_items(owner_id);
+CREATE INDEX IF NOT EXISTS idx_history_turn ON history_log(turn_number);
+"""
+
+
+def _safe_json_loads(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
+
+
+def parse_int(value: Any, default: int = 0) -> int:
+    """Safely parse integers even when an LLM returns strings like '2/5', '+10 po', or 'DD 14'."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        m = re.search(r"[+-]?\d+", value.strip())
+        if m:
+            try:
+                return int(m.group(0))
+            except ValueError:
+                return default
+    return default
+
+
+class GameDatabase:
+    """Manages a single campaign's SQLite database file."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.init_schema()
+
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    # ------------------------------------------------------------------
+    # Game metadata
+    # ------------------------------------------------------------------
+    def init_meta(
+        self,
+        game_id: str,
+        title: str,
+        language: str,
+        llm_provider: str,
+        llm_model: str,
+        llm_base_url: str,
+        lore_intro: str,
+    ) -> None:
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO game_meta (
+                    id, title, created_at, updated_at, language,
+                    turn_number, mode, llm_provider, llm_model, llm_base_url, lore_intro
+                ) VALUES (?, ?, ?, ?, ?, 0, 'exploration', ?, ?, ?, ?)
+                """,
+                (
+                    game_id,
+                    title,
+                    now,
+                    now,
+                    language,
+                    llm_provider,
+                    llm_model,
+                    llm_base_url,
+                    lore_intro,
+                ),
+            )
+
+    def get_meta(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM game_meta LIMIT 1").fetchone()
+            if not row:
+                return {}
+            data = dict(row)
+            data["db_file"] = self.db_path.name
+            data["db_path"] = str(self.db_path)
+            return data
+
+    def update_meta(self, **fields: Any) -> dict[str, Any]:
+        allowed = {
+            "title",
+            "language",
+            "turn_number",
+            "mode",
+            "llm_provider",
+            "llm_model",
+            "llm_base_url",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        updates["updated_at"] = utc_now()
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        values = list(updates.values())
+        with self._connect() as conn:
+            conn.execute(f"UPDATE game_meta SET {set_clause}", values)
+        return self.get_meta()
+
+    def increment_turn(self) -> int:
+        meta = self.get_meta()
+        next_turn = int(meta.get("turn_number", 0)) + 1
+        self.update_meta(turn_number=next_turn)
+        return next_turn
+
+    # ------------------------------------------------------------------
+    # Environment state
+    # ------------------------------------------------------------------
+    def init_environment(self, env: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO environment_state (
+                    id, region, location_name, location_description, weather,
+                    time_of_day, day_number, danger_level, active_quests_json,
+                    world_flags_json, nearby_exits_json, notable_features_json
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    env.get("region", "Marches de Fractardom"),
+                    env.get("location_name", "Ruines de Val-Rouille"),
+                    env.get("location_description", ""),
+                    env.get("weather", "Pluie battante"),
+                    env.get("time_of_day", "Crépuscule"),
+                    int(env.get("day_number", 1)),
+                    int(env.get("danger_level", 1)),
+                    json.dumps(env.get("active_quests", []), ensure_ascii=False),
+                    json.dumps(env.get("world_flags", {}), ensure_ascii=False),
+                    json.dumps(env.get("nearby_exits", []), ensure_ascii=False),
+                    json.dumps(env.get("notable_features", []), ensure_ascii=False),
+                ),
+            )
+
+    def get_environment(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM environment_state WHERE id = 1").fetchone()
+            if not row:
+                return {}
+            d = dict(row)
+            return {
+                "region": d["region"],
+                "location_name": d["location_name"],
+                "location_description": d["location_description"],
+                "weather": d["weather"],
+                "time_of_day": d["time_of_day"],
+                "day_number": d["day_number"],
+                "danger_level": d["danger_level"],
+                "active_quests": _safe_json_loads(d["active_quests_json"], []),
+                "world_flags": _safe_json_loads(d["world_flags_json"], {}),
+                "nearby_exits": _safe_json_loads(d["nearby_exits_json"], []),
+                "notable_features": _safe_json_loads(d["notable_features_json"], []),
+            }
+
+    def update_environment(self, updates: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_environment()
+        if not current:
+            return {}
+        str_fields = ("region", "location_name", "location_description", "weather", "time_of_day")
+        list_fields = ("active_quests", "nearby_exits", "notable_features")
+        for key in (
+            *str_fields,
+            "day_number",
+            "danger_level",
+            *list_fields,
+            "world_flags",
+        ):
+            if key not in updates or updates[key] is None:
+                continue
+            val = updates[key]
+            if key == "danger_level":
+                parsed = parse_int(val, current.get("danger_level", 1))
+                current[key] = max(1, min(5, parsed))
+            elif key == "day_number":
+                parsed = parse_int(val, current.get("day_number", 1))
+                current[key] = max(1, parsed)
+            elif key == "world_flags":
+                if isinstance(val, dict):
+                    merged = dict(current.get("world_flags", {}))
+                    merged.update(val)
+                    current[key] = merged
+            elif key in list_fields:
+                if isinstance(val, list):
+                    cleaned = [str(item).strip() for item in val if str(item).strip()]
+                    if cleaned:
+                        current[key] = cleaned
+                elif isinstance(val, str) and val.strip():
+                    current[key] = [val.strip()]
+            elif key in str_fields:
+                s = str(val).strip()
+                if s:
+                    current[key] = s
+        self.init_environment(current)
+        self.update_meta()
+        return self.get_environment()
+
+    # ------------------------------------------------------------------
+    # Characters & inventories
+    # ------------------------------------------------------------------
+    def _deserialize_character(self, row: sqlite3.Row, include_inventory: bool = True) -> dict[str, Any]:
+        d = dict(row)
+        d["status_effects"] = _safe_json_loads(d.pop("status_effects_json", "[]"), [])
+        d["is_alive"] = bool(d["is_alive"])
+        d["is_in_party"] = bool(d["is_in_party"])
+        d["modifiers"] = {
+            "str": ability_modifier(d["str_stat"]),
+            "dex": ability_modifier(d["dex_stat"]),
+            "con": ability_modifier(d["con_stat"]),
+            "int": ability_modifier(d["int_stat"]),
+            "wis": ability_modifier(d["wis_stat"]),
+            "cha": ability_modifier(d["cha_stat"]),
+        }
+        if include_inventory:
+            d["inventory"] = self.get_inventory(d["id"])
+        if d["role"] in ("player", "companion"):
+            from .world import get_character_progression
+
+            prog = get_character_progression(d)
+            d["abilities"] = prog["abilities"]
+            d["next_feature"] = prog["next_feature"]
+        return d
+
+    def _deserialize_item(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["equipped"] = bool(d["equipped"])
+        for field in ("damage_dice", "damage_type", "heal_dice", "description"):
+            val = d.get(field)
+            if val is None or str(val).strip().lower() in ("none", "null"):
+                d[field] = ""
+        d["properties"] = _safe_json_loads(d.pop("properties_json", "{}"), {})
+        return d
+
+    def create_character(self, char: dict[str, Any]) -> dict[str, Any]:
+        char_id = char.get("id") or f"{char.get('role', 'char')}_{uuid.uuid4().hex[:8]}"
+        max_hp = int(char.get("max_hp", 12))
+        hp = int(char.get("hp", max_hp))
+        dex_stat = int(char.get("dex_stat", 10))
+        base_ac = int(char.get("base_ac", 10))
+        ac = int(char.get("ac", base_ac + ability_modifier(dex_stat)))
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO characters (
+                    id, name, role, race, char_class, level, xp, hp, max_hp, temp_hp,
+                    base_ac, ac, initiative_bonus, speed,
+                    str_stat, dex_stat, con_stat, int_stat, wis_stat, cha_stat,
+                    proficiency_bonus, gold, status_effects_json, personality, backstory,
+                    loyalty, is_alive, is_in_party, portrait_icon,
+                    ability_name, ability_description, ability_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    char_id,
+                    char["name"],
+                    char.get("role", "npc"),
+                    char.get("race", "Humain"),
+                    char.get("char_class", "Aventurier"),
+                    int(char.get("level", 1)),
+                    int(char.get("xp", 0)),
+                    hp,
+                    max_hp,
+                    int(char.get("temp_hp", 0)),
+                    base_ac,
+                    ac,
+                    int(char.get("initiative_bonus", 0)),
+                    int(char.get("speed", 30)),
+                    int(char.get("str_stat", 10)),
+                    dex_stat,
+                    int(char.get("con_stat", 10)),
+                    int(char.get("int_stat", 10)),
+                    int(char.get("wis_stat", 10)),
+                    int(char.get("cha_stat", 10)),
+                    int(char.get("proficiency_bonus", 2)),
+                    int(char.get("gold", 0)),
+                    json.dumps(char.get("status_effects", []), ensure_ascii=False),
+                    char.get("personality", ""),
+                    char.get("backstory", ""),
+                    int(char.get("loyalty", 75)),
+                    1 if char.get("is_alive", True) and hp > 0 else 0,
+                    1 if char.get("is_in_party", True) else 0,
+                    char.get("portrait_icon", "⚔️"),
+                    char.get("ability_name", ""),
+                    char.get("ability_description", ""),
+                    char.get("ability_key", ""),
+                ),
+            )
+        for item in char.get("starting_items", []):
+            self.add_item(char_id, item)
+        self.recalculate_ac(char_id)
+        return self.get_character(char_id)  # type: ignore[return-value]
+
+    def get_character(self, char_id: str, include_inventory: bool = True) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM characters WHERE id = ?", (char_id,)).fetchone()
+            if not row:
+                return None
+            return self._deserialize_character(row, include_inventory=include_inventory)
+
+    def get_player(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM characters WHERE role = 'player' LIMIT 1").fetchone()
+            if not row:
+                return None
+            return self._deserialize_character(row, include_inventory=True)
+
+    def get_companions(self, only_in_party: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM characters WHERE role = 'companion'"
+        if only_in_party:
+            query += " AND is_in_party = 1"
+        query += " ORDER BY name ASC"
+        with self._connect() as conn:
+            rows = conn.execute(query).fetchall()
+            return [self._deserialize_character(r, include_inventory=True) for r in rows]
+
+    def get_characters_by_ids(self, char_ids: list[str]) -> list[dict[str, Any]]:
+        if not char_ids:
+            return []
+        placeholders = ",".join("?" for _ in char_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM characters WHERE id IN ({placeholders})", char_ids
+            ).fetchall()
+            by_id = {r["id"]: self._deserialize_character(r, include_inventory=True) for r in rows}
+            return [by_id[cid] for cid in char_ids if cid in by_id]
+
+    def update_character(self, char_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {
+            "name",
+            "level",
+            "xp",
+            "hp",
+            "max_hp",
+            "temp_hp",
+            "base_ac",
+            "ac",
+            "initiative_bonus",
+            "speed",
+            "str_stat",
+            "dex_stat",
+            "con_stat",
+            "int_stat",
+            "wis_stat",
+            "cha_stat",
+            "proficiency_bonus",
+            "gold",
+            "personality",
+            "backstory",
+            "loyalty",
+            "is_alive",
+            "is_in_party",
+        }
+        updates: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k == "status_effects":
+                updates["status_effects_json"] = json.dumps(v, ensure_ascii=False)
+            elif k in allowed:
+                if k in ("is_alive", "is_in_party"):
+                    updates[k] = 1 if v else 0
+                elif k == "loyalty":
+                    updates[k] = max(0, min(100, int(v)))
+                elif k == "gold":
+                    updates[k] = max(0, int(v))
+                else:
+                    updates[k] = v
+        if not updates:
+            return self.get_character(char_id)
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        values = list(updates.values()) + [char_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE characters SET {set_clause} WHERE id = ?", values)
+        return self.get_character(char_id)
+
+    def recalculate_ac(self, char_id: str) -> int:
+        char = self.get_character(char_id, include_inventory=True)
+        if not char:
+            return 10
+        dex_mod = ability_modifier(char["dex_stat"])
+        equipped_armor = [
+            it for it in char["inventory"] if it["equipped"] and it["item_type"] == "armor"
+        ]
+        equipped_shields = [
+            it for it in char["inventory"] if it["equipped"] and it["item_type"] == "shield"
+        ]
+        if equipped_armor:
+            armor = equipped_armor[0]
+            base = armor["armor_base_ac"] or 10
+            dex_cap = armor["armor_dex_cap"]
+            ac = base + min(dex_mod, dex_cap) + armor["ac_bonus"]
+        else:
+            ac = char["base_ac"] + dex_mod
+        for shield in equipped_shields:
+            ac += shield["ac_bonus"] or 2
+        # Any misc/relic items with passive ac_bonus while equipped
+        for item in char["inventory"]:
+            if item["equipped"] and item["item_type"] in ("relic", "misc") and item["ac_bonus"]:
+                ac += item["ac_bonus"]
+        ac = max(8, ac)
+        self.update_character(char_id, ac=ac)
+        return ac
+
+    def add_item(self, owner_id: str, item: dict[str, Any]) -> dict[str, Any]:
+        # Stack identical consumables/misc items by name if unequipped
+        name = item["name"]
+        item_type = item.get("item_type", "misc")
+        quantity = max(1, int(item.get("quantity", 1)))
+        if item_type in ("consumable", "misc"):
+            with self._connect() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM inventory_items WHERE owner_id = ? AND name = ? AND item_type = ?",
+                    (owner_id, name, item_type),
+                ).fetchone()
+                if existing:
+                    new_qty = existing["quantity"] + quantity
+                    conn.execute(
+                        "UPDATE inventory_items SET quantity = ? WHERE id = ?",
+                        (new_qty, existing["id"]),
+                    )
+                    updated = conn.execute(
+                        "SELECT * FROM inventory_items WHERE id = ?", (existing["id"],)
+                    ).fetchone()
+                    return self._deserialize_item(updated)
+
+        item_id = item.get("id") or f"item_{uuid.uuid4().hex[:8]}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO inventory_items (
+                    id, owner_id, name, item_type, description, quantity, equipped,
+                    damage_dice, damage_type, attack_stat, attack_bonus, ac_bonus,
+                    armor_base_ac, armor_dex_cap, heal_dice, value_gold, properties_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_id,
+                    owner_id,
+                    name,
+                    item_type,
+                    item.get("description", ""),
+                    quantity,
+                    1 if item.get("equipped", False) else 0,
+                    item.get("damage_dice", ""),
+                    item.get("damage_type", ""),
+                    item.get("attack_stat", "str"),
+                    int(item.get("attack_bonus", 0)),
+                    int(item.get("ac_bonus", 0)),
+                    int(item.get("armor_base_ac", 0)),
+                    int(item.get("armor_dex_cap", 99)),
+                    item.get("heal_dice", ""),
+                    int(item.get("value_gold", 0)),
+                    json.dumps(item.get("properties", {}), ensure_ascii=False),
+                ),
+            )
+            row = conn.execute("SELECT * FROM inventory_items WHERE id = ?", (item_id,)).fetchone()
+        if item.get("equipped", False):
+            self.recalculate_ac(owner_id)
+        return self._deserialize_item(row)
+
+    def get_inventory(self, owner_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM inventory_items
+                WHERE owner_id = ?
+                ORDER BY equipped DESC, item_type ASC, name ASC
+                """,
+                (owner_id,),
+            ).fetchall()
+            return [self._deserialize_item(r) for r in rows]
+
+    def get_item(self, item_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM inventory_items WHERE id = ?", (item_id,)).fetchone()
+            return self._deserialize_item(row) if row else None
+
+    def toggle_equip_item(self, owner_id: str, item_id: str) -> dict[str, Any] | None:
+        item = self.get_item(item_id)
+        if not item or item["owner_id"] != owner_id:
+            return None
+        if item["item_type"] not in ("weapon", "armor", "shield", "relic"):
+            return item
+        new_state = 0 if item["equipped"] else 1
+        with self._connect() as conn:
+            if new_state == 1 and item["item_type"] in ("weapon", "armor", "shield"):
+                conn.execute(
+                    "UPDATE inventory_items SET equipped = 0 WHERE owner_id = ? AND item_type = ?",
+                    (owner_id, item["item_type"]),
+                )
+            conn.execute(
+                "UPDATE inventory_items SET equipped = ? WHERE id = ?",
+                (new_state, item_id),
+            )
+        self.recalculate_ac(owner_id)
+        return self.get_item(item_id)
+
+    def consume_item(self, owner_id: str, item_id: str) -> dict[str, Any] | None:
+        item = self.get_item(item_id)
+        if not item or item["owner_id"] != owner_id:
+            return None
+        with self._connect() as conn:
+            if item["quantity"] > 1:
+                conn.execute(
+                    "UPDATE inventory_items SET quantity = quantity - 1 WHERE id = ?",
+                    (item_id,),
+                )
+            else:
+                conn.execute("DELETE FROM inventory_items WHERE id = ?", (item_id,))
+        return item
+
+    # ------------------------------------------------------------------
+    # Combat sessions
+    # ------------------------------------------------------------------
+    def create_combat_session(
+        self,
+        started_turn: int,
+        initiative_order: list[dict[str, Any]],
+        enemy_ids: list[str],
+    ) -> dict[str, Any]:
+        combat_id = f"combat_{uuid.uuid4().hex[:8]}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO combat_sessions (
+                    id, started_turn, ended_turn, status, round_number,
+                    current_turn_index, initiative_order_json, enemy_ids_json,
+                    combat_log_json, summary
+                ) VALUES (?, ?, NULL, 'active', 1, 0, ?, ?, '[]', '')
+                """,
+                (
+                    combat_id,
+                    started_turn,
+                    json.dumps(initiative_order, ensure_ascii=False),
+                    json.dumps(enemy_ids, ensure_ascii=False),
+                ),
+            )
+        self.update_meta(mode="combat")
+        return self.get_active_combat()  # type: ignore[return-value]
+
+    def _deserialize_combat(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["initiative_order"] = _safe_json_loads(d.pop("initiative_order_json", "[]"), [])
+        d["enemy_ids"] = _safe_json_loads(d.pop("enemy_ids_json", "[]"), [])
+        d["combat_log"] = _safe_json_loads(d.pop("combat_log_json", "[]"), [])
+        d["enemies"] = self.get_characters_by_ids(d["enemy_ids"])
+        return d
+
+    def get_active_combat(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM combat_sessions WHERE status = 'active' ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            return self._deserialize_combat(row) if row else None
+
+    def get_recent_combats(self, limit: int = 3) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM combat_sessions ORDER BY rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._deserialize_combat(r) for r in rows]
+
+    def update_combat_session(self, combat_id: str, **fields: Any) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k == "initiative_order":
+                updates["initiative_order_json"] = json.dumps(v, ensure_ascii=False)
+            elif k == "enemy_ids":
+                updates["enemy_ids_json"] = json.dumps(v, ensure_ascii=False)
+            elif k == "combat_log":
+                updates["combat_log_json"] = json.dumps(v, ensure_ascii=False)
+            elif k in ("ended_turn", "status", "round_number", "current_turn_index", "summary"):
+                updates[k] = v
+        if not updates:
+            return self.get_active_combat()
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        values = list(updates.values()) + [combat_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE combat_sessions SET {set_clause} WHERE id = ?", values)
+            row = conn.execute("SELECT * FROM combat_sessions WHERE id = ?", (combat_id,)).fetchone()
+            return self._deserialize_combat(row) if row else None
+
+    # ------------------------------------------------------------------
+    # History log
+    # ------------------------------------------------------------------
+    def add_history(
+        self,
+        turn_number: int,
+        entry_type: str,
+        actor_name: str,
+        content: str,
+        mechanical_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ts = utc_now()
+        mech_json = json.dumps(mechanical_data or {}, ensure_ascii=False)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO history_log (turn_number, timestamp, entry_type, actor_name, content, mechanical_data_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (turn_number, ts, entry_type, actor_name, content, mech_json),
+            )
+            row_id = cur.lastrowid
+            row = conn.execute("SELECT * FROM history_log WHERE id = ?", (row_id,)).fetchone()
+        return self._deserialize_history(row)
+
+    def _deserialize_history(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["mechanical_data"] = _safe_json_loads(d.pop("mechanical_data_json", "{}"), {})
+        return d
+
+    def get_history(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM history_log ORDER BY id DESC LIMIT ?
+                ) ORDER BY id ASC
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._deserialize_history(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Composite snapshots & DB inspection
+    # ------------------------------------------------------------------
+    def get_full_state(self, history_limit: int = 80) -> dict[str, Any]:
+        return {
+            "meta": self.get_meta(),
+            "environment": self.get_environment(),
+            "player": self.get_player(),
+            "companions": self.get_companions(only_in_party=True),
+            "combat": self.get_active_combat(),
+            "history": self.get_history(limit=history_limit),
+        }
+
+    def get_db_inspection(self) -> dict[str, Any]:
+        tables = [
+            "game_meta",
+            "environment_state",
+            "characters",
+            "inventory_items",
+            "combat_sessions",
+            "history_log",
+        ]
+        result: dict[str, Any] = {
+            "db_file": self.db_path.name,
+            "db_path": str(self.db_path),
+            "size_bytes": self.db_path.stat().st_size if self.db_path.exists() else 0,
+            "tables": {},
+        }
+        with self._connect() as conn:
+            for table in tables:
+                count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM {table} ORDER BY rowid DESC LIMIT 30"
+                    ).fetchall()
+                ]
+                result["tables"][table] = {"count": count, "rows": rows}
+        return result
+
+
+# ----------------------------------------------------------------------
+# Multi-save helpers
+# ----------------------------------------------------------------------
+def list_games(saves_dir: Path = DEFAULT_SAVES_DIR) -> list[dict[str, Any]]:
+    saves_dir = Path(saves_dir)
+    if not saves_dir.exists():
+        return []
+    games: list[dict[str, Any]] = []
+    for db_file in sorted(saves_dir.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            db = GameDatabase(db_file)
+            meta = db.get_meta()
+            player = db.get_player()
+            env = db.get_environment()
+            if not meta:
+                continue
+            games.append(
+                {
+                    "id": meta["id"],
+                    "title": meta["title"],
+                    "db_file": db_file.name,
+                    "updated_at": meta["updated_at"],
+                    "turn_number": meta["turn_number"],
+                    "mode": meta["mode"],
+                    "language": meta["language"],
+                    "llm_provider": meta["llm_provider"],
+                    "llm_model": meta["llm_model"],
+                    "player_name": player["name"] if player else "",
+                    "player_class": player["char_class"] if player else "",
+                    "player_hp": f"{player['hp']}/{player['max_hp']}" if player else "",
+                    "location": env.get("location_name", ""),
+                }
+            )
+        except Exception:
+            continue
+    return games
+
+
+def get_game_db(game_id: str, saves_dir: Path = DEFAULT_SAVES_DIR) -> GameDatabase | None:
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", game_id)
+    if not safe_id:
+        return None
+    db_path = Path(saves_dir) / f"{safe_id}.db"
+    if not db_path.exists():
+        return None
+    return GameDatabase(db_path)
+
+
+def delete_game(game_id: str, saves_dir: Path = DEFAULT_SAVES_DIR) -> bool:
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", game_id)
+    if not safe_id:
+        return False
+    db_path = Path(saves_dir) / f"{safe_id}.db"
+    if db_path.exists():
+        db_path.unlink()
+        return True
+    return False

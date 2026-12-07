@@ -1,0 +1,14 @@
+[project]
+name = "fractardom"
+version = "0.1.0"
+description = "Jeu d'aventure Donjons et Dragons dans le royaume de Fractardom, géré par un LLM avec règles de combat déterministes et base de données SQLite par partie."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+fractardom = "fractardom.server:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"

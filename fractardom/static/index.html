@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fractardom — Chroniques d'un Empire Brisé</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-sigil">⚜</span>
+      <div>
+        <h1>FRACTARDOM</h1>
+        <span class="brand-sub" id="active-campaign-subtitle">Chroniques d'un Empire Brisé</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="db-pill" class="pill pill-muted hidden" title="Base de données SQLite de la partie"></span>
+      <span id="llm-pill" class="pill pill-gold hidden" title="Fournisseur LLM actif"></span>
+      <button class="btn btn-ghost" id="btn-open-campaigns" type="button">📜 Parties</button>
+      <button class="btn btn-ghost" id="btn-open-llm" type="button">🤖 LLM</button>
+      <button class="btn btn-ghost" id="btn-open-db" type="button">🗄️ Base SQLite</button>
+      <button class="btn btn-primary" id="btn-new-campaign" type="button">+ Nouvelle Partie</button>
+    </div>
+  </header>
+
+  <main id="app-shell" class="app-shell">
+    <!-- Empty / Landing view when no game selected -->
+    <section id="landing-view" class="landing-view">
+      <div class="landing-card">
+        <div class="landing-header">
+          <div class="eyebrow">DONJONS &amp; DRAGONS • MAÎTRE DU JEU LLM • RÈGLES FIXES DE COMBAT</div>
+          <h2>Les Terres Fracturées de Fractardom</h2>
+          <div class="lang-toggle">
+            <button type="button" class="btn btn-xs btn-ghost active" id="intro-lang-en">Original (EN)</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="intro-lang-fr">Français (FR)</button>
+          </div>
+        </div>
+        <blockquote id="landing-lore" class="lore-quote"></blockquote>
+        <div class="landing-grid">
+          <div class="landing-panel">
+            <h3>Reprendre une chronique</h3>
+            <div id="landing-games-list" class="saved-games-list"></div>
+          </div>
+          <div class="landing-panel landing-cta">
+            <h3>Forger une nouvelle destinée</h3>
+            <p class="muted">
+              Chaque partie dispose de sa propre base de données SQLite enregistrant l'historique,
+              l'environnement, votre personnage, vos compagnons PNJ, leurs PV et leurs inventaires.
+              Les combats obéissent à des règles fixes D&amp;D avant d'être narrés par le LLM.
+            </p>
+            <button type="button" class="btn btn-primary btn-lg" id="btn-landing-new">
+              ⚔️ Commencer une Nouvelle Partie
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Active 3-Column Game Dashboard -->
+    <div id="game-view" class="game-layout hidden">
+      <!-- LEFT COLUMN: Player & Companions -->
+      <aside class="sidebar sidebar-left">
+        <section class="panel" id="player-panel">
+          <div class="panel-header">
+            <h3>Héros</h3>
+            <span id="player-level-badge" class="badge">Niv. 1</span>
+          </div>
+          <div id="player-card-content"></div>
+        </section>
+
+        <section class="panel" id="companions-panel">
+          <div class="panel-header">
+            <h3>Compagnons PNJ</h3>
+            <span id="companions-count" class="badge">0</span>
+          </div>
+          <div id="companions-list"></div>
+        </section>
+      </aside>
+
+      <!-- CENTER COLUMN: Chronicle & Actions / Combat -->
+      <section class="center-stage">
+        <div id="warning-banner" class="warning-banner hidden"></div>
+
+        <div id="chronicle-feed" class="chronicle-feed"></div>
+
+        <div id="loading-indicator" class="loading-indicator hidden">
+          <span class="spinner"></span>
+          <span id="loading-text">Le Maître du Jeu consulte les chroniques...</span>
+        </div>
+
+        <!-- Exploration Controls -->
+        <div id="exploration-dock" class="action-dock">
+          <div id="suggested-actions" class="suggested-actions"></div>
+          <form id="exploration-form" class="action-form">
+            <input
+              type="text"
+              id="player-input"
+              placeholder="Décrivez votre action (ex: j'inspecte les arches brisées, je parle à Ser Aldric, je fouille la garnison...)"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn btn-primary" id="btn-send-action">Agir</button>
+          </form>
+          <div class="quick-bar">
+            <button type="button" class="btn btn-xs btn-danger-soft" id="btn-trigger-encounter">
+              ⚔️ Rencontre / Combat
+            </button>
+            <button type="button" class="btn btn-xs btn-emerald" id="btn-open-heal">
+              💚 Soins &amp; Potions
+            </button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-short-rest">
+              🔥 Repos court (1d8+CON)
+            </button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-long-rest">
+              🏕️ Repos long (PV max)
+            </button>
+          </div>
+        </div>
+
+        <!-- Tactical Fixed-Rule Combat Controls -->
+        <div id="combat-dock" class="combat-dock hidden">
+          <div class="combat-header">
+            <div class="combat-title">
+              <span>⚔️ COMBAT ACTIF</span>
+              <span id="combat-round-badge" class="badge badge-danger">Round 1</span>
+            </div>
+            <div id="initiative-strip" class="initiative-strip"></div>
+          </div>
+
+          <div id="enemy-cards" class="enemy-cards"></div>
+
+          <div class="combat-flavor-row">
+            <input
+              type="text"
+              id="combat-flavor-input"
+              placeholder="Détail narratif optionnel pour le LLM (ex: je vise sa cuisse, je pare avec mon pavois...)"
+              autocomplete="off"
+            />
+          </div>
+
+          <div class="combat-actions-bar">
+            <button type="button" class="btn btn-danger" id="btn-combat-attack">
+              ⚔️ Attaquer
+            </button>
+            <button type="button" class="btn btn-secondary" id="btn-combat-defend">
+              🛡️ Défense / Garde (+2 CA)
+            </button>
+            <div id="combat-abilities-group" class="combat-abilities-group"></div>
+            <div class="combat-item-group">
+              <select id="combat-item-select" aria-label="Objet consommable"></select>
+              <button type="button" class="btn btn-emerald" id="btn-combat-item">
+                🧪 Utiliser
+              </button>
+            </div>
+            <button type="button" class="btn btn-ghost" id="btn-combat-flee">
+              🏃 Fuir (DEX)
+            </button>
+          </div>
+        </div>
+
+        <!-- Game Over Banner -->
+        <div id="gameover-dock" class="gameover-dock hidden">
+          <h3>💀 Votre héros est tombé dans les ruines de Fractardom</h3>
+          <p class="muted">La chronique reste archivée dans sa base SQLite. Vous pouvez en inspecter l'historique ou lancer une nouvelle aventure.</p>
+          <button type="button" class="btn btn-primary" id="btn-gameover-new">Nouvelle Partie</button>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: Environment & Quests -->
+      <aside class="sidebar sidebar-right">
+        <section class="panel" id="environment-panel">
+          <div class="panel-header">
+            <h3>Environnement</h3>
+            <span id="env-day-badge" class="badge">Jour 1</span>
+          </div>
+          <div id="environment-content"></div>
+        </section>
+
+        <section class="panel" id="quests-panel">
+          <div class="panel-header">
+            <h3>Quêtes &amp; Repères</h3>
+          </div>
+          <div id="quests-content"></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <!-- MODAL: New Campaign -->
+  <div id="modal-new-game" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-new-game"></div>
+    <div class="modal-box modal-lg">
+      <div class="modal-header">
+        <h3>Nouvelle Campagne dans Fractardom</h3>
+        <button type="button" class="btn-icon" data-close-modal="modal-new-game">✕</button>
+      </div>
+      <form id="new-game-form" class="modal-body">
+        <div class="form-row-2">
+          <label class="field">
+            <span>Nom de la chronique (base SQLite)</span>
+            <input type="text" id="ng-title" value="Les Cendres de Val-Rouille" required />
+          </label>
+          <label class="field">
+            <span>Nom de votre héros</span>
+            <input type="text" id="ng-player-name" value="Kaelen" required />
+          </label>
+        </div>
+
+        <div class="field">
+          <span>Classe du héros</span>
+          <div id="ng-classes" class="choice-grid"></div>
+        </div>
+
+        <div class="field">
+          <span>Compagnons non-joueurs (1 à 3)</span>
+          <div id="ng-companions" class="choice-grid choice-grid-3"></div>
+        </div>
+
+        <div class="form-row-2">
+          <label class="field">
+            <span>Lieu de départ</span>
+            <select id="ng-location"></select>
+          </label>
+          <label class="field">
+            <span>Langue de narration</span>
+            <select id="ng-language">
+              <option value="fr" selected>Français</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+        </div>
+
+        <fieldset class="llm-fieldset">
+          <legend>Moteur LLM (Maître du Jeu)</legend>
+          <div class="form-row-3">
+            <label class="field">
+              <span>Fournisseur</span>
+              <select id="ng-provider">
+                <option value="ollama">Ollama (Local)</option>
+                <option value="openai">OpenAI / Compatible</option>
+                <option value="anthropic">Anthropic (Claude)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="offline">Hors-ligne (Chroniqueur local)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Modèle</span>
+              <input type="text" id="ng-model" value="llama3.1" />
+              <select id="ng-model-select" class="hidden" aria-label="Modèle Ollama"></select>
+            </label>
+            <label class="field">
+              <span>URL de base (optionnel)</span>
+              <input type="text" id="ng-base-url" value="http://localhost:11434" />
+            </label>
+          </div>
+          <div class="form-row-2">
+            <label class="field">
+              <span>Clé API (en mémoire uniquement, jamais sauvée dans le .db)</span>
+              <input type="password" id="ng-api-key" placeholder="Laissez vide pour Ollama ou variable d'env." />
+            </label>
+            <div class="field field-end">
+              <div class="btn-group">
+                <button type="button" class="btn btn-xs btn-ghost" id="btn-ng-fetch-ollama">🔄 Modèles Ollama</button>
+                <button type="button" class="btn btn-xs btn-secondary" id="btn-ng-test-llm">🔌 Tester</button>
+              </div>
+              <small id="ng-llm-status" class="muted"></small>
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-new-game">Annuler</button>
+          <button type="submit" class="btn btn-primary">⚔️ Créer la Partie &amp; la Base SQLite</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Saved Campaigns -->
+  <div id="modal-campaigns" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-campaigns"></div>
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>Parties sauvegardées (1 base SQLite par partie)</h3>
+        <button type="button" class="btn-icon" data-close-modal="modal-campaigns">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="modal-games-list" class="saved-games-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: LLM Settings -->
+  <div id="modal-llm" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-llm"></div>
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>Configuration du Maître du Jeu (LLM)</h3>
+        <button type="button" class="btn-icon" data-close-modal="modal-llm">✕</button>
+      </div>
+      <form id="llm-settings-form" class="modal-body">
+        <label class="field">
+          <span>Fournisseur</span>
+          <select id="set-provider">
+            <option value="ollama">Ollama (Local)</option>
+            <option value="openai">OpenAI / Compatible (OpenRouter, Groq, Mistral, LM Studio...)</option>
+            <option value="anthropic">Anthropic (Claude)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="offline">Hors-ligne (Chroniqueur de secours)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Modèle</span>
+          <input type="text" id="set-model" />
+          <select id="set-model-select" class="hidden" aria-label="Modèle Ollama"></select>
+        </label>
+        <label class="field">
+          <span>URL de base</span>
+          <input type="text" id="set-base-url" />
+        </label>
+        <label class="field">
+          <span>Clé API (session mémoire uniquement)</span>
+          <input type="password" id="set-api-key" placeholder="Optionnel si variable d'environnement définie" />
+        </label>
+        <label class="field">
+          <span>Langue de narration</span>
+          <select id="set-language">
+            <option value="fr">Français</option>
+            <option value="en">English</option>
+          </select>
+        </label>
+        <div class="btn-group">
+          <button type="button" class="btn btn-xs btn-ghost" id="btn-set-fetch-ollama">🔄 Détecter modèles Ollama</button>
+          <button type="button" class="btn btn-xs btn-secondary" id="btn-set-test-llm">🔌 Tester la connexion</button>
+        </div>
+        <p id="set-llm-status" class="muted"></p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-llm">Fermer</button>
+          <button type="submit" class="btn btn-primary">Enregistrer</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Trigger Custom Encounter -->
+  <div id="modal-encounter" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-encounter"></div>
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>Déclencher un Combat (Règles fixes D&amp;D)</h3>
+        <button type="button" class="btn-icon" data-close-modal="modal-encounter">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Choisissez les adversaires dans le bestiaire de Fractardom ou lancez une embuscade aléatoire adaptée au niveau de danger actuel.</p>
+        <div id="encounter-bestiary" class="bestiary-grid"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="btn-encounter-random">🎲 Embuscade aléatoire</button>
+          <button type="button" class="btn btn-danger" id="btn-encounter-start">⚔️ Engager la sélection</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Out-of-combat Healing Spells & Potions -->
+  <div id="modal-heal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-heal"></div>
+    <div class="modal-box modal-lg">
+      <div class="modal-header">
+        <h3>💚 Sorts de soin &amp; Potions (hors combat)</h3>
+        <button type="button" class="btn-icon" data-close-modal="modal-heal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="heal-feedback" class="heal-feedback hidden"></div>
+        <div class="field">
+          <span>1. Choisissez le personnage à soigner</span>
+          <div id="heal-targets" class="choice-grid"></div>
+        </div>
+        <div class="field">
+          <span>2. Sorts &amp; capacités de soin du groupe</span>
+          <div id="heal-abilities-list" class="heal-actions-list"></div>
+        </div>
+        <div class="field">
+          <span>3. Potions &amp; consommables du groupe</span>
+          <div id="heal-items-list" class="heal-actions-list"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-heal">Fermer</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SQLite Database Inspector -->
+  <div id="modal-db" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-db"></div>
+    <div class="modal-box modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3>Inspecteur de la Base SQLite</h3>
+          <small id="db-inspect-meta" class="muted"></small>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal="modal-db">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="db-tabs" class="db-tabs"></div>
+        <div id="db-table-content" class="db-table-content"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

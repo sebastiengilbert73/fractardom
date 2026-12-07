@@ -1,0 +1,1174 @@
+"""Game Master orchestrator combining per-game SQLite state, deterministic D&D rules, and LLM narration."""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+from pathlib import Path
+from typing import Any
+
+from .db import DEFAULT_SAVES_DIR, GameDatabase, parse_int, sanitize_game_id
+from .llm import LLMConfig, LLMError, chat_completion, extract_json_object
+from .rules import (
+    apply_rest,
+    resolve_out_of_combat_consumable,
+    resolve_out_of_combat_heal_ability,
+    resolve_player_combat_turn,
+    resolve_skill_check,
+    start_combat,
+)
+from .world import (
+    BESTIARY,
+    FRACTARDOM_INTRO_EN,
+    FRACTARDOM_INTRO_FR,
+    get_class_template,
+    get_companion_template,
+    get_location_template,
+)
+
+
+def create_campaign(
+    *,
+    title: str,
+    player_name: str,
+    class_key: str = "legionnaire",
+    companion_keys: list[str] | None = None,
+    location_key: str = "val_rouille",
+    language: str = "fr",
+    llm_provider: str = "ollama",
+    llm_model: str = "llama3.1",
+    llm_base_url: str = "http://localhost:11434",
+    saves_dir: Path = DEFAULT_SAVES_DIR,
+) -> tuple[GameDatabase, dict[str, Any]]:
+    """Create a brand new campaign with its own dedicated SQLite database."""
+    game_id = sanitize_game_id(title or player_name or "fractardom")
+    db_path = Path(saves_dir) / f"{game_id}.db"
+    db = GameDatabase(db_path)
+
+    lang = "en" if language == "en" else "fr"
+    intro_text = FRACTARDOM_INTRO_EN if lang == "en" else FRACTARDOM_INTRO_FR
+
+    db.init_meta(
+        game_id=game_id,
+        title=(title or f"Chronique de {player_name}").strip(),
+        language=lang,
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+        llm_base_url=llm_base_url,
+        lore_intro=FRACTARDOM_INTRO_EN,
+    )
+
+    # Environment
+    loc = get_location_template(location_key)
+    db.init_environment(loc)
+
+    # Player
+    cls = get_class_template(class_key)
+    player = db.create_character(
+        {
+            "id": "player_hero",
+            "name": (player_name or "Aventurier").strip(),
+            "role": "player",
+            "race": "Humain",
+            "char_class": cls["name"],
+            "level": 1,
+            "xp": 0,
+            "max_hp": cls["max_hp"],
+            "hp": cls["max_hp"],
+            "str_stat": cls["str_stat"],
+            "dex_stat": cls["dex_stat"],
+            "con_stat": cls["con_stat"],
+            "int_stat": cls["int_stat"],
+            "wis_stat": cls["wis_stat"],
+            "cha_stat": cls["cha_stat"],
+            "gold": cls["gold"],
+            "portrait_icon": cls["portrait_icon"],
+            "ability_key": cls["ability_key"],
+            "ability_name": cls["ability_name"],
+            "ability_description": cls["ability_description"],
+            "backstory": cls["description"],
+            "starting_items": cls["starting_items"],
+        }
+    )
+
+    # Companions
+    chosen_comps = companion_keys if companion_keys is not None else ["aldric", "orin"]
+    created_companions: list[dict[str, Any]] = []
+    for key in chosen_comps[:3]:
+        try:
+            tmpl = get_companion_template(key)
+        except KeyError:
+            continue
+        comp = db.create_character(
+            {
+                "id": f"comp_{key}",
+                "name": tmpl["name"],
+                "role": "companion",
+                "race": tmpl["race"],
+                "char_class": tmpl["char_class"],
+                "level": 1,
+                "xp": 0,
+                "max_hp": tmpl["max_hp"],
+                "hp": tmpl["max_hp"],
+                "str_stat": tmpl["str_stat"],
+                "dex_stat": tmpl["dex_stat"],
+                "con_stat": tmpl["con_stat"],
+                "int_stat": tmpl["int_stat"],
+                "wis_stat": tmpl["wis_stat"],
+                "cha_stat": tmpl["cha_stat"],
+                "gold": tmpl["gold"],
+                "loyalty": tmpl["loyalty"],
+                "personality": tmpl["personality"],
+                "backstory": tmpl["backstory"],
+                "portrait_icon": tmpl["portrait_icon"],
+                "ability_key": tmpl["ability_key"],
+                "ability_name": tmpl["ability_name"],
+                "ability_description": tmpl["ability_description"],
+                "starting_items": tmpl["starting_items"],
+            }
+        )
+        created_companions.append(comp)
+
+    # Opening history entries
+    db.add_history(
+        turn_number=0,
+        entry_type="intro",
+        actor_name="Chronique de Fractardom",
+        content=intro_text,
+        mechanical_data={"original_english_intro": FRACTARDOM_INTRO_EN},
+    )
+
+    comp_names = ", ".join(c["name"] for c in created_companions)
+    if lang == "en":
+        opening = (
+            f"You arrive at **{loc['location_name']}** ({loc['region']}). "
+            f"{loc['location_description']}\n\n"
+            + (
+                f"At your side stand your companions: {comp_names}. "
+                if comp_names
+                else ""
+            )
+            + "What do you do?"
+        )
+    else:
+        opening = (
+            f"Vous parvenez à **{loc['location_name']}** ({loc['region']}). "
+            f"{loc['location_description']}\n\n"
+            + (
+                f"À vos côtés veillent vos compagnons : {comp_names}. "
+                if comp_names
+                else ""
+            )
+            + "La pluie martèle la pierre brisée. Que décidez-vous de faire ?"
+        )
+
+    db.add_history(
+        turn_number=0,
+        entry_type="narration",
+        actor_name="Maître du Jeu",
+        content=opening,
+        mechanical_data={
+            "suggested_actions": [
+                "Inspecter les arches brisées et les traces dans la boue",
+                "Avancer prudemment vers la porte de la garnison",
+                "Consulter vos compagnons sur la marche à suivre",
+                "Patrouiller aux abords pour repérer d'éventuels maraudeurs",
+            ]
+        },
+    )
+    return db, db.get_full_state()
+
+
+def _format_state_for_prompt(db: GameDatabase) -> str:
+    state = db.get_full_state(history_limit=14)
+    env = state["environment"]
+    player = state["player"]
+    companions = state["companions"]
+    history = state["history"]
+
+    def _fmt_inv(items: list[dict[str, Any]]) -> str:
+        if not items:
+            return "aucun"
+        parts = []
+        for it in items:
+            tag = " [équipé]" if it["equipped"] else ""
+            qty = f" x{it['quantity']}" if it["quantity"] > 1 else ""
+            parts.append(f"{it['name']}{qty}{tag}")
+        return ", ".join(parts)
+
+    lines = [
+        "=== ENVIRONNEMENT ===",
+        f"Région : {env.get('region')}",
+        f"Lieu : {env.get('location_name')} — {env.get('location_description')}",
+        f"Météo : {env.get('weather')} | Moment : {env.get('time_of_day')} (Jour {env.get('day_number')}) | Niveau de danger : {env.get('danger_level')} (entier de 1 à 5)",
+        f"Issues proches : {', '.join(env.get('nearby_exits', []))}",
+        f"Quêtes actives : {' ; '.join(env.get('active_quests', []))}",
+        "",
+        "=== JOUEUR ===",
+        f"{player['name']} ({player['char_class']} Niv.{player['level']}) | PV: {player['hp']}/{player['max_hp']} | CA: {player['ac']} | Or: {player['gold']} po",
+        f"Stats: FOR {player['str_stat']}, DEX {player['dex_stat']}, CON {player['con_stat']}, INT {player['int_stat']}, SAG {player['wis_stat']}, CHA {player['cha_stat']}",
+        f"Effets: {', '.join(player['status_effects']) or 'aucun'}",
+        f"Inventaire: {_fmt_inv(player['inventory'])}",
+        "",
+        "=== COMPAGNONS ===",
+    ]
+    if companions:
+        for c in companions:
+            status = "Vivant" if c["is_alive"] else "Inconscient"
+            lines.append(
+                f"- {c['name']} ({c['char_class']}) | {status} | PV: {c['hp']}/{c['max_hp']} | CA: {c['ac']} | Loyauté: {c['loyalty']}/100 | Personnalité: {c['personality']} | Inventaire: {_fmt_inv(c['inventory'])}"
+            )
+    else:
+        lines.append("(Aucun compagnon)")
+
+    lines.append("")
+    lines.append("=== STATUT DU COMBAT & ENNEMIS RÉCENTS (VÉRITÉ SQLITE) ===")
+    if state.get("combat"):
+        lines.append("Un combat est ACTUELLEMENT EN COURS.")
+    else:
+        lines.append("AUCUN COMBAT EN COURS (Mode : exploration). Les combats terminés ci-dessous sont FINIS.")
+    recent_combats = db.get_recent_combats(limit=3)
+    if recent_combats:
+        status_labels = {
+            "victory": "VICTOIRE — TOUS LES ENNEMIS SONT MORTS/VAINCUS",
+            "fled": "FUITE",
+            "defeat": "DÉFAITE",
+            "active": "EN COURS",
+        }
+        for cbt in recent_combats:
+            label = status_labels.get(cbt["status"], cbt["status"])
+            enemies_desc = ", ".join(
+                f"{e['name']} ({'VIVANT' if e['is_alive'] and e['hp'] > 0 else 'MORT / VAINCU'}, {e['hp']}/{e['max_hp']} PV)"
+                for e in cbt.get("enemies", [])
+            )
+            turn_range = (
+                f"Tours {cbt['started_turn']}-{cbt['ended_turn']}"
+                if cbt.get("ended_turn") is not None
+                else f"Depuis tour {cbt['started_turn']}"
+            )
+            summary_part = f" | Résumé : {cbt['summary']}" if cbt.get("summary") else ""
+            lines.append(f"- [{turn_range}] {label} — Ennemis : {enemies_desc}{summary_part}")
+    else:
+        lines.append("(Aucun combat passé)")
+
+    lines.append("")
+    lines.append("=== HISTORIQUE RÉCENT ===")
+    for h in history[-10:]:
+        if h["entry_type"] == "intro":
+            continue
+        raw_content = h["content"].replace("\n", " | ")
+        # Never truncate combat_mechanics/system so kills and victory outcomes are never cut off
+        if h["entry_type"] in ("combat_mechanics", "system"):
+            snippet = raw_content
+        else:
+            snippet = raw_content[:1500]
+        lines.append(f"[Tour {h['turn_number']} | {h['entry_type']} | {h['actor_name']}] {snippet}")
+
+    return "\n".join(lines)
+
+
+def _exploration_system_prompt(language: str) -> str:
+    lang_rule = (
+        "Write all narration, dialogue, and suggestions in rich dark-fantasy English."
+        if language == "en"
+        else "Écris toute la narration, les dialogues et les suggestions dans un français littéraire sombre et immersif (style Donjons et Dragons)."
+    )
+    bestiary_keys = ", ".join(BESTIARY.keys())
+    return f"""Tu es le Maître du Jeu (DM) d'une campagne Donjons et Dragons dans le royaume brisé de Fractardom.
+Contexte du monde : {FRACTARDOM_INTRO_EN}
+
+RÈGLES ABSOLUES :
+1. {lang_rule}
+2. Tu gères l'exploration, l'ambiance, les PNJ, les compagnons et l'évolution du monde.
+3. RESPECT STRICT DE L'ÉTAT SQLITE : Vérifie toujours la section « STATUT DU COMBAT & ENNEMIS RÉCENTS ». Si aucun combat n'est en cours et que des ennemis sont marqués « MORT / VAINCU », ils sont DÉFINITIVEMENT morts : ne les décris JAMAIS comme encore vivants, tapis ou prêts à attaquer, et ne propose JAMAIS d'attaquer un ennemi déjà vaincu !
+4. TU NE RÉSOUS JAMAIS DE COMBAT TOI-MÊME : si une nouvelle bataille éclate (nouvelle embuscade, attaque du joueur, nouveau monstre agressif), renseigne le champ "start_combat" avec une liste de 1 à 3 clés d'ennemis parmi [{bestiary_keys}]. Le moteur de règles fixes prendra immédiatement le relais pour les lancers de dés et les PV !
+5. Réponds UNIQUEMENT par un objet JSON valide respectant strictement ce format :
+{{
+  "narration": "Description vivante de la scène et conséquence de l'action (2 à 4 paragraphes courts).",
+  "companion_speech": [
+    {{"name": "Nom d'un compagnon présent", "line": "Réplique courte en lien avec la scène"}}
+  ],
+  "environment_updates": {{
+    "location_name": null,
+    "location_description": null,
+    "weather": null,
+    "time_of_day": null,
+    "danger_level": null,
+    "nearby_exits": null,
+    "notable_features": null,
+    "active_quests": null
+  }},
+  "state_changes": {{
+    "skill_check": null,
+    "gold_delta": 0,
+    "loyalty_changes": {{}},
+    "found_items": []
+  }},
+  "start_combat": null,
+  "suggested_actions": ["Action 1", "Action 2", "Action 3"]
+}}
+
+Détails des champs optionnels :
+- "skill_check" : si l'action nécessite un test de compétence, mets {{"stat": "dex|str|con|int|wis|cha", "dc": 12, "reason": "Crocheter la serrure"}}, sinon null.
+- "found_items" : objets trouvés par le joueur, ex: [{{"name": "Fiole ancienne", "item_type": "consumable", "description": "...", "heal_dice": "2d4+2", "value_gold": 25}}]. (item_type parmi weapon, armor, shield, consumable, relic, misc).
+- "start_combat" : null si pas de combat, OU {{"reason": "Embuscade d'orcs", "enemies": ["orc_marauder", "ruin_scavenger"]}}.
+"""
+
+
+def _combat_narration_system_prompt(language: str) -> str:
+    lang_rule = (
+        "Write in vivid, visceral dark-fantasy English."
+        if language == "en"
+        else "Écris en français vivant, viscéral et immersif (style Donjons et Dragons)."
+    )
+    return f"""Tu es le narrateur de combat (Maître du Jeu) pour Fractardom.
+Un moteur de règles fixes Donjons et Dragons vient de calculer TOUS les jets de dés, touches, esquives, dégâts et changements de points de vie.
+
+RÈGLES STRICTES :
+1. {lang_rule}
+2. RESPECTE SCRUPULEUSEMENT CHAQUE FAIT MÉCANIQUE fourni : ne change JAMAIS qui touche, qui manque, le montant exact des dégâts, les PV perdus ou restants, ni qui tombe.
+3. Donne vie à ces chiffres avec des détails cinématographiques concrets (exemple : si les règles indiquent que le joueur est touché et perd 3 PV, décris une estafilade à la cuisse qui le fait saigner et lui coûte 3 points de vie).
+4. Intègre brièvement l'environnement actuel (pluie, boue, ruines, colonnes brisées) et la réaction des compagnons si pertinent.
+5. Reste concis (1 à 3 courts paragraphes maximum), fluide et palpitant. Ne renvoie PAS de JSON, uniquement le texte narratif.
+"""
+
+
+# ----------------------------------------------------------------------
+# Built-in Offline / Fallback Narrator (deterministic & vivid)
+# ----------------------------------------------------------------------
+HIT_LOCATIONS_FR = [
+    "à la cuisse, ouvrant une entaille sanglante",
+    "à l'épaule, faisant crisser l'armure",
+    "au flanc, arrachant un souffle court",
+    "à l'avant-bras, projetant des gouttes de sang dans la poussière",
+    "en plein torse, faisant reculer la cible d'un pas lourd",
+    "près des côtes dans un choc brutal",
+]
+
+MISS_DESC_FR = [
+    "mais la cible pivote au dernier instant et l'attaque fend l'air humide.",
+    "mais l'acier ricoche dans une gerbe d'étincelles sur la garde adverse.",
+    "mais le coup s'écrase contre la pierre moussue sans trouver chair.",
+    "mais une parade précipitée dévie la trajectoire de justesse.",
+]
+
+
+def _offline_combat_narration(
+    events: list[dict[str, Any]],
+    env: dict[str, Any],
+    status: str,
+    rewards: dict[str, Any] | None,
+    language: str = "fr",
+    rng: random.Random | None = None,
+) -> str:
+    r = rng or random
+    paragraphs: list[str] = []
+    loc = env.get("location_name", "les ruines de Fractardom")
+
+    for ev in events:
+        etype = ev.get("event_type")
+        if etype == "attack":
+            att = ev["attacker_name"]
+            tgt = ev["target_name"]
+            wpn = ev.get("weapon_name", "son arme")
+            dmg = ev.get("damage", 0)
+            hp_after = ev.get("target_hp_after", 0)
+            hp_max = ev.get("target_max_hp", 0)
+            if ev.get("hit"):
+                loc_hit = r.choice(HIT_LOCATIONS_FR)
+                crit = "D'un coup fulgurant et magistral, " if ev.get("is_crit") else ""
+                note = f" ({ev['flavor_note']})" if ev.get("flavor_note") else ""
+                line = (
+                    f"{crit}{att} abat {wpn} sur {tgt}{note} et frappe {loc_hit}, "
+                    f"infligeant **{dmg} points de dégâts** ({ev.get('damage_type', 'physique')}) "
+                    f"— {tgt} ne tient plus qu'à {hp_after}/{hp_max} PV."
+                )
+                if ev.get("target_defeated"):
+                    line += f" Sous la violence de l'impact, {tgt} s'effondre dans la boue de {loc} !"
+                paragraphs.append(line)
+            else:
+                miss_txt = r.choice(MISS_DESC_FR)
+                fumble = " Dans un faux pas maladroit, " if ev.get("is_fumble") else ""
+                paragraphs.append(f"{fumble}{att} lance un assaut avec {wpn} contre {tgt}, {miss_txt}")
+
+        elif etype == "defend":
+            paragraphs.append(
+                f"{ev['attacker_name']} raffermit sa prise, lève sa garde et observe chaque mouvement ennemi (CA portée à {ev['new_effective_ac']})."
+            )
+        elif etype in ("heal", "use_item"):
+            paragraphs.append(
+                f"{ev['attacker_name']} fait jouer {ev.get('action_label', 'un soin')} sur {ev['target_name']} : "
+                f"les plaies se referment partiellement (+{ev.get('healed', 0)} PV, désormais {ev['target_hp_after']}/{ev['target_max_hp']} PV)."
+            )
+        elif etype == "flee":
+            if ev.get("success"):
+                paragraphs.append(
+                    f"Profitant d'une brèche entre les pierres éboulées de {loc}, {ev['attacker_name']} entraîne le groupe hors de portée des lames ennemies !"
+                )
+            else:
+                paragraphs.append(
+                    f"{ev['attacker_name']} tente de rompre l'encerclement, mais les adversaires coupent toute retraite !"
+                )
+
+    if status == "victory":
+        rew = rewards["summary"] if rewards else "Les ennemis sont vaincus."
+        paragraphs.append(
+            f"Le silence retombe lourdement sur {loc}, troublé seulement par vos souffles haletants. {rew}."
+        )
+    elif status == "defeat":
+        paragraphs.append(
+            f"La vision se trouble tandis que le froid des pierres de Fractardom vous envahit. Votre chronique s'interrompt dans le sang et les cendres..."
+        )
+
+    return "\n\n".join(paragraphs) if paragraphs else "L'affrontement fait rage dans les ruines."
+
+
+def _offline_exploration_response(
+    db: GameDatabase,
+    player_input: str,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Deterministic interactive GM fallback when running in offline mode or when LLM is unreachable."""
+    r = rng or random
+    text = player_input.lower()
+    env = db.get_environment()
+    companions = db.get_companions(only_in_party=True)
+    loc_name = env.get("location_name", "Fractardom")
+    danger = int(env.get("danger_level", 2))
+
+    # Detect combat intent or patrol
+    combat_keywords = (
+        "attaqu", "combat", "batt", "tue", "frapp", "patrouill", "embuscade",
+        "orc", "monstre", "ennemi", "fight", "attack", "battle", "scout", "chercher des ennuis",
+    )
+    if any(k in text for k in combat_keywords):
+        pool = (
+            ["orc_marauder", "ruin_scavenger"]
+            if danger <= 2
+            else ["warlord_mercenary", "skeletal_legionnaire", "orc_shaman"]
+        )
+        enemies = [r.choice(pool)]
+        if danger >= 2 and r.random() < 0.65:
+            enemies.append(r.choice(pool))
+        comp_speech = []
+        if companions:
+            comp_speech.append(
+                {
+                    "name": companions[0]["name"],
+                    "line": "« Armes au clair ! Ils sortent de l'ombre des ruines ! »",
+                }
+            )
+        return {
+            "narration": (
+                f"Alors que vous progressez au cœur de **{loc_name}**, un raclement de fer "
+                f"déchire le murmure de la pluie. Des silhouettes hostiles surgissent d'entre les "
+                f"piliers effondrés, lames dégainées, prêtes à verser le sang !"
+            ),
+            "companion_speech": comp_speech,
+            "environment_updates": {},
+            "state_changes": {},
+            "start_combat": {"reason": "Rencontre hostile dans les ruines", "enemies": enemies},
+            "suggested_actions": [],
+        }
+
+    # Detect search / inspect
+    if any(k in text for k in ("fouill", "inspect", "examin", "cherch", "relique", "trésor", "search", "inspect")):
+        found_gold = r.randint(3, 11)
+        found_items = []
+        if r.random() < 0.4:
+            found_items.append(
+                {
+                    "name": "Potion de soins oubliée",
+                    "item_type": "consumable",
+                    "description": "Fiole scellée à la cire impériale (2d4+2 PV).",
+                    "heal_dice": "2d4+2",
+                    "value_gold": 25,
+                }
+            )
+        comp_speech = (
+            [
+                {
+                    "name": companions[0]["name"],
+                    "line": "« Des traces fraîches… quelqu'un est passé ici avant nous, et n'est peut-être pas loin. »",
+                }
+            ]
+            if companions
+            else []
+        )
+        return {
+            "narration": (
+                f"Vous scrutez méthodiquement les décombres de **{loc_name}**. Sous une dalle "
+                f"fendue portant l'aigle de l'ancien empire, vous mettez la main sur une bourse "
+                f"moisie contenant {found_gold} pièces d'or frappées d'un roi oublié, ainsi que "
+                f"des marques de bottes s'enfonçant vers l'intérieur des ruines."
+            ),
+            "companion_speech": comp_speech,
+            "environment_updates": {},
+            "state_changes": {
+                "skill_check": {"stat": "wis", "dc": 11, "reason": "Inspection des ruines"},
+                "gold_delta": found_gold,
+                "found_items": found_items,
+            },
+            "start_combat": None,
+            "suggested_actions": [
+                "Suivre les traces vers l'intérieur des ruines",
+                "Patrouiller pour débusquer d'éventuels maraudeurs",
+                "Interroger vos compagnons sur l'emblème découvert",
+            ],
+        }
+
+    # Detect moving / advancing
+    if any(k in text for k in ("avanc", "entr", "march", "route", "porte", "bastion", "marais", "palais", "go", "enter")):
+        exits = env.get("nearby_exits") or []
+        next_loc = exits[0] if exits else "Galeries Effondrées de Fractardom"
+        return {
+            "narration": (
+                f"Vous vous engagez résolument vers **{next_loc}**. Les pavés brisés cèdent sous "
+                f"vos pas tandis que l'odeur de fer rouillé et de mousse humide s'intensifie. "
+                f"Plus loin, une salle voûtée à demi écroulée laisse deviner un ancien poste de garde "
+                f"où vacille une lueur suspecte."
+            ),
+            "companion_speech": (
+                [
+                    {
+                        "name": companions[0]["name"],
+                        "line": "« Restons groupés. Ces vieilles pierres cachent autant de pillards que d'orcs. »",
+                    }
+                ]
+                if companions
+                else []
+            ),
+            "environment_updates": {
+                "location_name": next_loc,
+                "location_description": (
+                    f"Une zone délabrée reliée à {loc_name}, où les vestiges impériaux portent "
+                    f"encore les stigmates des guerres de succession."
+                ),
+                "nearby_exits": [
+                    loc_name,
+                    "Salle d'armes effondrée",
+                    "Escalier plongeant vers les cryptes",
+                ],
+            },
+            "state_changes": {},
+            "start_combat": None,
+            "suggested_actions": [
+                "Approcher discrètement de la lueur suspecte",
+                "Fouiller la salle d'armes effondrée",
+                "Déclencher une reconnaissance offensive",
+            ],
+        }
+
+    # Generic / talk / roleplay
+    comp_speech = []
+    if companions:
+        c = r.choice(companions)
+        comp_speech.append(
+            {
+                "name": c["name"],
+                "line": f"« En tant que {c['char_class'].lower()}, je vous conseille la prudence. Fractardom ne pardonne aucune erreur, mais je vous couvre. »",
+            }
+        )
+    return {
+        "narration": (
+            f"Votre décision résonne dans l'air humide de **{loc_name}**. Autour de vous, "
+            f"les vestiges de l'ancien empire semblent retenir leur souffle : l'eau ruisselle "
+            f"le long des colonnes fissurées et au loin, un cri guttural rappelle que les marches "
+            f"appartiennent désormais aux maraudeurs et aux bêtes des profondeurs."
+        ),
+        "companion_speech": comp_speech,
+        "environment_updates": {},
+        "state_changes": {},
+        "start_combat": None,
+        "suggested_actions": [
+            "Fouiller les décombres à la recherche de reliques",
+            "Avancer vers la prochaine zone",
+            "Patrouiller pour affronter les rôdeurs des environs",
+        ],
+    }
+
+
+def _apply_exploration_effects(
+    db: GameDatabase,
+    turn_number: int,
+    gm_data: dict[str, Any],
+    rng: random.Random | None = None,
+) -> list[dict[str, Any]]:
+    """Apply validated, rule-bounded non-combat changes from the LLM response to SQLite."""
+    mechanical_notes: list[dict[str, Any]] = []
+    player = db.get_player()
+
+    # 1. Environment updates
+    env_upd = gm_data.get("environment_updates")
+    if isinstance(env_upd, dict):
+        clean_env = {k: v for k, v in env_upd.items() if v is not None and v != ""}
+        if clean_env:
+            db.update_environment(clean_env)
+            mechanical_notes.append({"type": "environment", "updates": clean_env})
+
+    # 2. State changes
+    sc = gm_data.get("state_changes")
+    if isinstance(sc, dict) and player:
+        # Skill check
+        check_req = sc.get("skill_check")
+        if isinstance(check_req, dict) and check_req.get("stat"):
+            dc = max(5, min(25, parse_int(check_req.get("dc"), 12)))
+            res = resolve_skill_check(player, str(check_req["stat"]), dc, rng=rng)
+            res["reason"] = str(check_req.get("reason", "Test de compétence"))
+            mechanical_notes.append({"type": "skill_check", "result": res})
+            outcome = "RÉUSSITE" if res["success"] else "ÉCHEC"
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="system",
+                actor_name="Règles D&D",
+                content=(
+                    f"Test de {res['stat']} ({res['reason']}) : "
+                    f"1d20({res['d20']}) {res['modifier']:+d} = {res['total']} vs DD {res['dc']} → {outcome}"
+                ),
+                mechanical_data=res,
+            )
+
+        # Gold delta (bounded)
+        gold_delta = parse_int(sc.get("gold_delta"), 0)
+        if gold_delta != 0:
+            delta = max(-50, min(100, gold_delta))
+            new_gold = max(0, int(player["gold"]) + delta)
+            db.update_character(player["id"], gold=new_gold)
+            mechanical_notes.append({"type": "gold", "delta": delta, "new_gold": new_gold})
+
+        # Found items
+        found_items = sc.get("found_items")
+        if isinstance(found_items, list):
+            for raw_item in found_items[:3]:
+                if isinstance(raw_item, dict) and raw_item.get("name"):
+                    itype = raw_item.get("item_type", "misc")
+                    if itype not in ("weapon", "armor", "shield", "consumable", "relic", "misc"):
+                        itype = "misc"
+                    def _opt_str(val: Any, max_len: int) -> str:
+                        if val is None:
+                            return ""
+                        s = str(val).strip()
+                        return "" if s.lower() in ("none", "null") else s[:max_len]
+
+                    added = db.add_item(
+                        player["id"],
+                        {
+                            "name": _opt_str(raw_item["name"], 60),
+                            "item_type": itype,
+                            "description": _opt_str(raw_item.get("description"), 200),
+                            "quantity": max(1, min(5, parse_int(raw_item.get("quantity"), 1))),
+                            "damage_dice": _opt_str(raw_item.get("damage_dice"), 10),
+                            "damage_type": _opt_str(raw_item.get("damage_type"), 20),
+                            "attack_stat": raw_item.get("attack_stat", "str")
+                            if raw_item.get("attack_stat") in ("str", "dex", "int", "wis")
+                            else "str",
+                            "ac_bonus": max(0, min(2, parse_int(raw_item.get("ac_bonus"), 0))),
+                            "heal_dice": _opt_str(raw_item.get("heal_dice"), 10),
+                            "value_gold": max(0, min(500, parse_int(raw_item.get("value_gold"), 10))),
+                        },
+                    )
+                    mechanical_notes.append({"type": "item_found", "item": added["name"]})
+
+        # Companion loyalty deltas
+        loyalty_map = sc.get("loyalty_changes")
+        if isinstance(loyalty_map, dict):
+            companions = db.get_companions(only_in_party=True)
+            for comp in companions:
+                for k, v in loyalty_map.items():
+                    delta_raw = parse_int(v, 0)
+                    if str(k).lower() in comp["name"].lower() and delta_raw != 0:
+                        delta = max(-10, min(10, delta_raw))
+                        db.update_character(comp["id"], loyalty=int(comp["loyalty"]) + delta)
+                        mechanical_notes.append(
+                            {"type": "loyalty", "companion": comp["name"], "delta": delta}
+                        )
+
+    return mechanical_notes
+
+
+def narrate_combat_events(
+    db: GameDatabase,
+    events: list[dict[str, Any]],
+    status: str,
+    rewards: dict[str, Any] | None,
+    llm_config: LLMConfig,
+    rng: random.Random | None = None,
+) -> tuple[str, str | None]:
+    """Ask the LLM to narrate immutable combat events calculated by the fixed rules engine."""
+    meta = db.get_meta()
+    env = db.get_environment()
+    lang = meta.get("language", "fr")
+
+    if llm_config.provider == "offline":
+        return _offline_combat_narration(events, env, status, rewards, lang, rng=rng), None
+
+    facts_lines = [
+        f"Lieu actuel : {env.get('location_name')} ({env.get('weather')})",
+        f"Statut du combat après cet échange : {status}",
+        "",
+        "FAITS MÉCANIQUES IMMUABLES (issus des lancers de dés) :",
+    ]
+    for idx, ev in enumerate(events, 1):
+        line = f"{idx}. {ev.get('summary', '')}"
+        if ev.get("flavor_note"):
+            line += f" [Intention du joueur : {ev['flavor_note']}]"
+        facts_lines.append(line)
+    recent = db.get_recent_combats(limit=1)
+    if recent:
+        enemies_status = ", ".join(
+            f"{e['name']}: {'VIVANT' if e['is_alive'] and e['hp'] > 0 else 'MORT / VAINCU'} ({e['hp']}/{e['max_hp']} PV)"
+            for e in recent[0].get("enemies", [])
+        )
+        if enemies_status:
+            facts_lines.append(f"État final des ennemis : {enemies_status}")
+    if rewards:
+        facts_lines.append(f"Récompenses de victoire : {rewards.get('summary', '')}")
+        for lu in rewards.get("level_ups", []):
+            feats = ", ".join(f["name"] for f in lu.get("unlocked_features", []))
+            extra = f" (nouvelle capacité : {feats})" if feats else ""
+            facts_lines.append(
+                f"Montée de niveau : {lu['character_name']} atteint le niveau {lu['new_level']} (+{lu['hp_gain']} PV max){extra}"
+            )
+
+    try:
+        narration = chat_completion(
+            llm_config,
+            system_prompt=_combat_narration_system_prompt(lang),
+            user_prompt="\n".join(facts_lines),
+            expect_json=False,
+        )
+        return narration.strip(), None
+    except LLMError as exc:
+        fallback = _offline_combat_narration(events, env, status, rewards, lang, rng=rng)
+        return fallback, f"LLM indisponible ({exc}) — narration générée par le chroniqueur de secours."
+
+
+def _normalize_gm_response(parsed: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize a parsed LLM JSON response, tolerating key typos like 'narressation'."""
+    lower_map = {str(k).strip().lower(): v for k, v in parsed.items()}
+
+    # 1. Resolve narration text even if the model misspelled 'narration'
+    narration: Any = lower_map.get("narration")
+    if not isinstance(narration, str) or not narration.strip():
+        for alias in ("narrative", "story", "description", "recit", "récit", "texte", "text", "scene", "scène"):
+            val = lower_map.get(alias)
+            if isinstance(val, str) and val.strip():
+                narration = val
+                break
+    if not isinstance(narration, str) or not narration.strip():
+        for k, val in lower_map.items():
+            if k.startswith("narr") and isinstance(val, str) and val.strip():
+                narration = val
+                break
+    if not isinstance(narration, str) or not narration.strip():
+        # Pick longest top-level prose string if the JSON clearly contains one
+        str_vals = [v.strip() for v in lower_map.values() if isinstance(v, str) and len(v.strip()) >= 20]
+        if str_vals:
+            narration = max(str_vals, key=len)
+
+    if not isinstance(narration, str) or not narration.strip():
+        return None
+
+    def _pick(*names: str, default: Any = None) -> Any:
+        for n in names:
+            if n in lower_map and lower_map[n] is not None:
+                return lower_map[n]
+        return default
+
+    return {
+        "narration": narration.strip(),
+        "companion_speech": _pick("companion_speech", "companions_speech", "dialogues", "dialogue", default=[]),
+        "environment_updates": _pick("environment_updates", "environment", default={}),
+        "state_changes": _pick("state_changes", "changes", default={}),
+        "start_combat": _pick("start_combat", "combat", default=None),
+        "suggested_actions": _pick("suggested_actions", "suggestions", "actions", default=[]),
+    }
+
+
+def _salvage_narration_from_broken_json(raw: str) -> str | None:
+    """If the LLM emitted truncated/malformed JSON starting with '{', salvage the narration value instead of showing raw JSON."""
+    stripped = raw.strip()
+    if not stripped.startswith("{") and "```" not in stripped:
+        return None
+    m = re.search(
+        r'"(?:narr[a-zA-Z_]*|story|description|recit|récit|texte|text)"\s*:\s*"((?:\\.|[^"\\])*)"',
+        stripped,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if not m:
+        return None
+    try:
+        return json.loads(f'"{m.group(1)}"').strip()
+    except json.JSONDecodeError:
+        return m.group(1).replace('\\n', '\n').replace('\\"', '"').strip()
+
+
+def process_exploration_turn(
+    db: GameDatabase,
+    player_input: str,
+    llm_config: LLMConfig,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Process a free-form player action during exploration."""
+    if db.get_active_combat():
+        raise ValueError("Un combat est en cours : utilisez les actions tactiques de combat.")
+    meta = db.get_meta()
+    if meta.get("mode") == "gameover":
+        raise ValueError("Cette partie est terminée (héros tombé au combat).")
+
+    player = db.get_player()
+    turn_number = db.increment_turn()
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="player_action",
+        actor_name=player["name"] if player else "Joueur",
+        content=player_input.strip(),
+    )
+
+    warning: str | None = None
+    lang = meta.get("language", "fr")
+
+    if llm_config.provider == "offline":
+        gm_data = _offline_exploration_response(db, player_input, rng=rng)
+    else:
+        state_context = _format_state_for_prompt(db)
+        user_prompt = (
+            f"{state_context}\n\n"
+            f"=== ACTION DU JOUEUR (Tour {turn_number}) ===\n"
+            f"{player_input.strip()}\n\n"
+            f"Réponds en JSON strict."
+        )
+        try:
+            raw = chat_completion(
+                llm_config,
+                system_prompt=_exploration_system_prompt(lang),
+                user_prompt=user_prompt,
+                expect_json=True,
+            )
+            parsed = extract_json_object(raw)
+            normalized = _normalize_gm_response(parsed) if parsed else None
+            if normalized:
+                gm_data = normalized
+            else:
+                salvaged = _salvage_narration_from_broken_json(raw)
+                # Model returned plain prose or truncated JSON: never dump raw JSON into the chronicle
+                gm_data = {
+                    "narration": salvaged or raw.strip(),
+                    "companion_speech": [],
+                    "environment_updates": {},
+                    "state_changes": {},
+                    "start_combat": None,
+                    "suggested_actions": [
+                        "Observer les environs avec prudence",
+                        "Avancer dans les ruines",
+                        "Parler à vos compagnons",
+                    ],
+                }
+        except LLMError as exc:
+            warning = f"LLM indisponible ({exc}) — tour géré par le chroniqueur de secours."
+            gm_data = _offline_exploration_response(db, player_input, rng=rng)
+
+    # Apply bounded mechanical effects (never allow a malformed optional field to drop the narration)
+    try:
+        mech_notes = _apply_exploration_effects(db, turn_number, gm_data, rng=rng)
+    except Exception as exc:
+        mech_notes = []
+        warning = warning or f"Certains effets secondaires du LLM ont été ignorés ({exc})."
+
+    # Log DM narration
+    raw_suggested = gm_data.get("suggested_actions")
+    suggested = (
+        [str(s).strip() for s in raw_suggested if str(s).strip()]
+        if isinstance(raw_suggested, list)
+        else []
+    )
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="narration",
+        actor_name="Maître du Jeu",
+        content=str(gm_data.get("narration", "")).strip(),
+        mechanical_data={"effects": mech_notes, "suggested_actions": suggested[:4]},
+    )
+
+    # Log companion dialogue
+    comp_speeches = gm_data.get("companion_speech")
+    if isinstance(comp_speeches, list):
+        for speech in comp_speeches[:2]:
+            if isinstance(speech, dict) and speech.get("name") and speech.get("line"):
+                db.add_history(
+                    turn_number=turn_number,
+                    entry_type="companion_dialogue",
+                    actor_name=str(speech["name"]),
+                    content=str(speech["line"]),
+                )
+
+    # Trigger fixed-rule combat if requested by GM
+    combat_trigger = gm_data.get("start_combat")
+    if isinstance(combat_trigger, dict) and combat_trigger.get("enemies"):
+        enemies_spec = combat_trigger["enemies"]
+        if isinstance(enemies_spec, str):
+            enemies_spec = [enemies_spec]
+        if isinstance(enemies_spec, list) and enemies_spec:
+            started = start_combat(db, enemies_spec, turn_number=turn_number, rng=rng)
+            init_str = " → ".join(
+                f"{e['name']} ({e['initiative']})" for e in started["initiative_order"]
+            )
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="combat_mechanics",
+                actor_name="Moteur de Combat",
+                content=f"⚔️ Le combat s'engage ! Ordre d'initiative : {init_str}",
+                mechanical_data={
+                    "initiative_order": started["initiative_order"],
+                    "events": started["events"],
+                    "status": started["status"],
+                },
+            )
+            if started["events"]:
+                narration, warn2 = narrate_combat_events(
+                    db,
+                    started["events"],
+                    started["status"],
+                    started["rewards"],
+                    llm_config,
+                    rng=rng,
+                )
+                warning = warning or warn2
+                db.add_history(
+                    turn_number=turn_number,
+                    entry_type="combat_narration",
+                    actor_name="Maître du Jeu",
+                    content=narration,
+                )
+
+    return {"state": db.get_full_state(), "warning": warning}
+
+
+def _format_level_up_line(lu: dict[str, Any]) -> str:
+    parts = [
+        f"⭐ **{lu['character_name']}** passe au **niveau {lu['new_level']}** (+{lu['hp_gain']} PV max → {lu['new_max_hp']} PV)"
+    ]
+    if lu.get("new_level", 0) >= 5 and lu.get("new_proficiency_bonus"):
+        parts.append(f"Maîtrise +{lu['new_proficiency_bonus']}")
+    for feat in lu.get("unlocked_features", []):
+        kind_lbl = "Capacité active" if feat.get("kind") == "active" else "Passif"
+        parts.append(f"✨ {feat['name']} ({kind_lbl}) : {feat['description']}")
+    return " — ".join(parts)
+
+
+def process_combat_turn(
+    db: GameDatabase,
+    action_type: str,
+    llm_config: LLMConfig,
+    target_id: str | None = None,
+    item_id: str | None = None,
+    ability_key: str | None = None,
+    flavor_note: str = "",
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Execute deterministic combat rules first, then ask the LLM to improvise narration."""
+    turn_number = db.increment_turn()
+
+    # 1. Fixed deterministic D&D combat rules
+    result = resolve_player_combat_turn(
+        db,
+        action_type=action_type,
+        turn_number=turn_number,
+        target_id=target_id,
+        item_id=item_id,
+        ability_key=ability_key,
+        flavor_note=flavor_note,
+        rng=rng,
+    )
+
+    events = result["events"]
+    status = result["status"]
+    rewards = result["rewards"]
+
+    # 2. Persist exact mechanical breakdown in SQLite history
+    summary_lines = [ev.get("summary", "") for ev in events if ev.get("summary")]
+    level_up_lines: list[str] = []
+    if rewards and rewards.get("summary"):
+        summary_lines.append(f"🏆 {rewards['summary']}")
+        for lu in rewards.get("level_ups", []):
+            line = _format_level_up_line(lu)
+            summary_lines.append(line)
+            level_up_lines.append(line)
+
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="combat_mechanics",
+        actor_name="Règles de Combat",
+        content="\n".join(summary_lines),
+        mechanical_data={
+            "events": events,
+            "status": status,
+            "rewards": rewards,
+        },
+    )
+
+    # 3. LLM improvises vivid narration grounded strictly in the immutable rules result
+    narration, warning = narrate_combat_events(
+        db,
+        events=events,
+        status=status,
+        rewards=rewards,
+        llm_config=llm_config,
+        rng=rng,
+    )
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="combat_narration",
+        actor_name="Maître du Jeu",
+        content=narration,
+    )
+
+    if level_up_lines:
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="system",
+            actor_name="Montée de Niveau",
+            content="\n".join(level_up_lines),
+            mechanical_data={"level_ups": rewards.get("level_ups", []) if rewards else []},
+        )
+
+    return {
+        "state": db.get_full_state(),
+        "combat_result": result,
+        "warning": warning,
+    }
+
+
+def trigger_encounter(
+    db: GameDatabase,
+    enemy_keys: list[str] | None,
+    llm_config: LLMConfig,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Explicitly trigger a fixed-rule combat encounter based on danger level or chosen bestiary keys."""
+    r = rng or random
+    env = db.get_environment()
+    danger = int(env.get("danger_level", 2))
+    if not enemy_keys:
+        if danger <= 1:
+            enemy_keys = [r.choice(["ruin_scavenger", "orc_marauder"])]
+        elif danger == 2:
+            enemy_keys = [r.choice(["orc_marauder", "ruin_scavenger"]), r.choice(["ruin_scavenger", "skeletal_legionnaire"])]
+        elif danger == 3:
+            enemy_keys = [r.choice(["warlord_mercenary", "marsh_stalker"]), r.choice(["orc_shaman", "skeletal_legionnaire"])]
+        else:
+            enemy_keys = [r.choice(["drake_whelp", "elder_wyrmling"])]
+
+    turn_number = db.increment_turn()
+    started = start_combat(db, enemy_keys, turn_number=turn_number, rng=r)
+    init_str = " → ".join(f"{e['name']} ({e['initiative']})" for e in started["initiative_order"])
+    enemy_names = ", ".join(e["name"] for e in started["enemies"])
+
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="combat_mechanics",
+        actor_name="Moteur de Combat",
+        content=f"⚔️ Embuscade dans {env.get('location_name')} ({enemy_names}) ! Initiative : {init_str}",
+        mechanical_data={
+            "initiative_order": started["initiative_order"],
+            "events": started["events"],
+            "status": started["status"],
+        },
+    )
+
+    warning = None
+    if started["events"]:
+        narration, warning = narrate_combat_events(
+            db,
+            started["events"],
+            started["status"],
+            started["rewards"],
+            llm_config,
+            rng=r,
+        )
+    else:
+        narration = (
+            f"Surgi des décombres de **{env.get('location_name')}**, le danger prend visage : "
+            f"**{enemy_names}** vous barre la route ! Vos mains se crispent sur vos armes — vous avez l'initiative."
+        )
+
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="combat_narration",
+        actor_name="Maître du Jeu",
+        content=narration,
+    )
+    return {"state": db.get_full_state(), "warning": warning}
+
+
+def process_rest(
+    db: GameDatabase,
+    rest_type: str = "short",
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    turn_number = db.increment_turn()
+    res = apply_rest(db, rest_type=rest_type, rng=rng)
+    label = "Repos long (campement)" if rest_type == "long" else "Repos court (halte)"
+    details = ", ".join(
+        f"{p['name']} +{p['healed']} PV ({p['hp_after']}/{p['max_hp']})"
+        for p in res["party_results"]
+    )
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="system",
+        actor_name=label,
+        content=f"🔥 {label} : {details}.",
+        mechanical_data=res,
+    )
+    return {"state": db.get_full_state(), "rest": res}
+
+
+def process_out_of_combat_heal_ability(
+    db: GameDatabase,
+    caster_id: str,
+    ability_key: str,
+    target_id: str | None = None,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    ev = resolve_out_of_combat_heal_ability(
+        db,
+        caster_id=caster_id,
+        ability_key=ability_key,
+        target_id=target_id,
+        rng=rng,
+    )
+    turn_number = db.increment_turn()
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="system",
+        actor_name=ev["attacker_name"],
+        content=f"💚 {ev['summary']}",
+        mechanical_data=ev,
+    )
+    return {"state": db.get_full_state(), "event": ev}
+
+
+def process_out_of_combat_consumable(
+    db: GameDatabase,
+    owner_id: str,
+    item_id: str,
+    target_id: str | None = None,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    ev = resolve_out_of_combat_consumable(
+        db,
+        owner_id=owner_id,
+        item_id=item_id,
+        target_id=target_id,
+        rng=rng,
+    )
+    turn_number = db.increment_turn()
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="system",
+        actor_name=ev["attacker_name"],
+        content=f"🧪 {ev['summary']}",
+        mechanical_data=ev,
+    )
+    return {"state": db.get_full_state(), "event": ev}

@@ -1,0 +1,600 @@
+"""Automated tests for Fractardom: SQLite isolation, fixed D&D rules, LLM narration, and HTTP API."""
+
+from __future__ import annotations
+
+import io
+import json
+import random
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fractardom.db import GameDatabase, get_game_db, list_games
+from fractardom.engine import (
+    create_campaign,
+    process_combat_turn,
+    process_exploration_turn,
+    process_rest,
+    trigger_encounter,
+)
+from fractardom.llm import LLMConfig, LLMError, _parse_ollama_list_output, extract_json_object, list_ollama_models
+from fractardom.rules import DEFENDING_STATUS, get_effective_ac, roll_d20, roll_dice
+from fractardom.server import FractardomRequestHandler
+
+
+class TestFractardomCore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.saves_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_per_game_sqlite_isolation_and_schema(self) -> None:
+        db1, state1 = create_campaign(
+            title="Campagne Nord",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["aldric", "orin"],
+            location_key="val_rouille",
+            llm_provider="offline",
+            saves_dir=self.saves_dir,
+        )
+        db2, state2 = create_campaign(
+            title="Campagne Marbre",
+            player_name="Sera",
+            class_key="erudit",
+            companion_keys=["lyra"],
+            location_key="marbre_blanc",
+            llm_provider="offline",
+            saves_dir=self.saves_dir,
+        )
+
+        self.assertNotEqual(db1.db_path, db2.db_path)
+        self.assertTrue(db1.db_path.exists())
+        self.assertTrue(db2.db_path.exists())
+
+        games = list_games(self.saves_dir)
+        self.assertEqual(len(games), 2)
+
+        # Verify player, companions, inventories, environment, and history
+        self.assertEqual(state1["player"]["name"], "Kaelen")
+        self.assertEqual(len(state1["companions"]), 2)
+        self.assertTrue(len(state1["player"]["inventory"]) >= 3)
+        self.assertTrue(len(state1["companions"][0]["inventory"]) >= 2)
+        self.assertEqual(state1["environment"]["location_name"], "Les Aqueducs Eventrés de Val-Rouille")
+        self.assertGreaterEqual(len(state1["history"]), 2)
+
+        self.assertEqual(state2["player"]["name"], "Sera")
+        self.assertEqual(len(state2["companions"]), 1)
+        self.assertEqual(state2["companions"][0]["name"], "Lyra « Main-d'Ombre »")
+
+        # Verify DB inspection returns all 6 tables
+        insp = db1.get_db_inspection()
+        for table in ("game_meta", "environment_state", "characters", "inventory_items", "combat_sessions", "history_log"):
+            self.assertIn(table, insp["tables"])
+
+    def test_equip_item_updates_ac(self) -> None:
+        db, state = create_campaign(
+            title="Test AC",
+            player_name="Aldo",
+            class_key="legionnaire",
+            companion_keys=[],
+            llm_provider="offline",
+            saves_dir=self.saves_dir,
+        )
+        player = state["player"]
+        initial_ac = player["ac"]
+        # Legionnaire starts with shield equipped (+2 AC)
+        shield = next(i for i in player["inventory"] if i["item_type"] == "shield")
+        self.assertTrue(shield["equipped"])
+
+        db.toggle_equip_item(player["id"], shield["id"])
+        updated = db.get_player()
+        assert updated is not None
+        self.assertEqual(updated["ac"], initial_ac - 2)
+
+        db.toggle_equip_item(player["id"], shield["id"])
+        re_equipped = db.get_player()
+        assert re_equipped is not None
+        self.assertEqual(re_equipped["ac"], initial_ac)
+
+    def test_dice_and_json_extractor(self) -> None:
+        rng = random.Random(42)
+        r = roll_dice("2d6+3", rng=rng)
+        self.assertEqual(len(r["rolls"]), 2)
+        self.assertEqual(r["total"], sum(r["rolls"]) + 3)
+
+        crit = roll_dice("1d8", rng=random.Random(42), double_dice=True)
+        self.assertEqual(len(crit["rolls"]), 2)
+
+        d20_adv = roll_d20(rng=random.Random(7), advantage=True)
+        self.assertEqual(d20_adv["roll"], max(d20_adv["all_rolls"]))
+
+        parsed = extract_json_object('Voici la réponse :\n```json\n{"narration": "Test", "gold": 5}\n```')
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["narration"], "Test")
+
+    def test_ollama_list_parsing_and_cli_fallback(self) -> None:
+        sample = (
+            "NAME                       ID              SIZE      MODIFIED\n"
+            "gemma4:26b                 abc123def456    16 GB     2 days ago\n"
+            "llama3.1:latest            999888777666    4.7 GB    5 days ago\n"
+        )
+        self.assertEqual(_parse_ollama_list_output(sample), ["gemma4:26b", "llama3.1:latest"])
+        with patch("fractardom.llm._http_json", side_effect=LLMError("offline")), patch(
+            "fractardom.llm._list_ollama_models_cli", return_value=["gemma4:26b"]
+        ):
+            self.assertEqual(list_ollama_models("http://localhost:11434"), ["gemma4:26b"])
+
+    def test_fixed_combat_rules_and_llm_narration_separation(self) -> None:
+        db, _ = create_campaign(
+            title="Bataille Fixe",
+            player_name="Taren",
+            class_key="legionnaire",
+            companion_keys=["orin"],
+            llm_provider="openai",
+            llm_model="mock-model",
+            saves_dir=self.saves_dir,
+        )
+
+        # Mock LLM narration to verify it receives immutable facts without mutating HP
+        captured_prompts: list[str] = []
+
+        def fake_chat(config, system_prompt, user_prompt, expect_json=False):
+            captured_prompts.append(user_prompt)
+            return "L'acier s'entrechoque sous la pluie ; une entaille à la cuisse fait couler le sang."
+
+        cfg = LLMConfig(provider="openai", model="mock-model", api_key="test")
+        rng = random.Random(101)
+
+        with patch("fractardom.engine.chat_completion", side_effect=fake_chat):
+            enc = trigger_encounter(db, ["ruin_scavenger"], cfg, rng=rng)
+            self.assertEqual(enc["state"]["meta"]["mode"], "combat")
+            self.assertIsNotNone(enc["state"]["combat"])
+
+            # 1. Defend action sets en_garde (+2 AC)
+            def_res = process_combat_turn(db, "defend", cfg, flavor_note="Je lève mon pavois", rng=rng)
+            events = def_res["combat_result"]["events"]
+            self.assertEqual(events[0]["event_type"], "defend")
+            self.assertTrue(any("FAITS MÉCANIQUES IMMUABLES" in p for p in captured_prompts))
+
+            # Verify player status / HP matches DB state exactly
+            if def_res["state"]["combat"]:
+                # 2. Fight until combat finishes (attack repeatedly)
+                for _ in range(15):
+                    st = db.get_full_state()
+                    if not st["combat"]:
+                        break
+                    living = [e for e in st["combat"]["enemies"] if e["is_alive"]]
+                    if not living:
+                        break
+                    res = process_combat_turn(
+                        db,
+                        "attack",
+                        cfg,
+                        target_id=living[0]["id"],
+                        flavor_note="Je frappe son flanc",
+                        rng=rng,
+                    )
+                    if res["combat_result"]["status"] != "active":
+                        break
+
+        final_state = db.get_full_state()
+        self.assertIn(final_state["meta"]["mode"], ("exploration", "gameover"))
+        mech_entries = [h for h in final_state["history"] if h["entry_type"] == "combat_mechanics"]
+        narr_entries = [h for h in final_state["history"] if h["entry_type"] == "combat_narration"]
+        self.assertGreaterEqual(len(mech_entries), 2)
+        self.assertGreaterEqual(len(narr_entries), 2)
+
+    def test_consumable_and_rest_rules(self) -> None:
+        db, _ = create_campaign(
+            title="Test Soins",
+            player_name="Bram",
+            class_key="eclaireur",
+            companion_keys=["aldric"],
+            llm_provider="offline",
+            saves_dir=self.saves_dir,
+        )
+        player = db.get_player()
+        assert player is not None
+        db.update_character(player["id"], hp=6)
+
+        rest_res = process_rest(db, rest_type="short", rng=random.Random(5))
+        healed_player = rest_res["state"]["player"]
+        self.assertGreater(healed_player["hp"], 6)
+        self.assertLessEqual(healed_player["hp"], healed_player["max_hp"])
+
+        long_res = process_rest(db, rest_type="long")
+        self.assertEqual(long_res["state"]["player"]["hp"], long_res["state"]["player"]["max_hp"])
+        self.assertEqual(long_res["state"]["environment"]["day_number"], 2)
+
+    def test_llm_quirky_json_types_do_not_crash_narration(self) -> None:
+        db, _ = create_campaign(
+            title="Test Gemma JSON",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["aldric"],
+            llm_provider="ollama",
+            llm_model="gemma4:26b",
+            saves_dir=self.saves_dir,
+        )
+        quirky_reply = json.dumps(
+            {
+                "narration": "Les empreintes dans la boue mènent vers la porte nord de la garnison.",
+                "companion_speech": [{"name": "Ser Aldric de Vaelen", "line": "Ce sont des traces d'orcs."}],
+                "environment_updates": {
+                    "danger_level": "3/5",
+                    "day_number": "Jour 2",
+                    "nearby_exits": "Porte nord de la Garnison",
+                },
+                "state_changes": {
+                    "skill_check": {"stat": "wis", "dc": "DD 12", "reason": "Pister les traces"},
+                    "gold_delta": "+5 po",
+                    "loyalty_changes": {"Aldric": "+2"},
+                },
+                "start_combat": None,
+                "suggested_actions": ["Suivre les traces"],
+            }
+        )
+        cfg = LLMConfig(provider="ollama", model="gemma4:26b")
+        with patch("fractardom.engine.chat_completion", return_value=quirky_reply):
+            res = process_exploration_turn(db, "J'inspecte les traces dans la boue", cfg)
+
+        st = res["state"]
+        self.assertEqual(st["environment"]["danger_level"], 3)
+        self.assertEqual(st["environment"]["day_number"], 2)
+        self.assertEqual(st["environment"]["nearby_exits"], ["Porte nord de la Garnison"])
+        self.assertEqual(st["player"]["gold"], 30)
+        self.assertTrue(
+            any("empreintes dans la boue" in h["content"] for h in st["history"])
+        )
+
+    def test_post_combat_prompt_includes_defeated_enemies_without_truncation(self) -> None:
+        db, _ = create_campaign(
+            title="Test Post Combat",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["aldric", "orin", "lyra"],
+            llm_provider="ollama",
+            llm_model="gemma4:26b",
+            saves_dir=self.saves_dir,
+        )
+        cfg = LLMConfig(provider="offline")
+        rng = random.Random(12)
+        trigger_encounter(db, ["orc_marauder", "marsh_stalker"], cfg, rng=rng)
+
+        # Defeat both enemies via combat rules
+        st = db.get_full_state()
+        assert st["combat"] is not None
+        for enemy in st["combat"]["enemies"]:
+            if enemy["is_alive"]:
+                db.update_character(enemy["id"], hp=1)
+        for _ in range(10):
+            st = db.get_full_state()
+            if not st["combat"]:
+                break
+            living = [e for e in st["combat"]["enemies"] if e["is_alive"]]
+            if not living:
+                break
+            process_combat_turn(db, "attack", cfg, target_id=living[0]["id"], rng=rng)
+
+        self.assertEqual(db.get_meta()["mode"], "exploration")
+
+        captured: list[str] = []
+
+        def fake_chat(config, system_prompt, user_prompt, expect_json=False):
+            captured.append(user_prompt)
+            return json.dumps(
+                {
+                    "narration": "Les deux ennemis gisent sans vie dans la boue.",
+                    "companion_speech": [],
+                    "environment_updates": {},
+                    "state_changes": {},
+                    "start_combat": None,
+                    "suggested_actions": ["Continuer"],
+                }
+            )
+
+        ollama_cfg = LLMConfig(provider="ollama", model="gemma4:26b")
+        with patch("fractardom.engine.chat_completion", side_effect=fake_chat):
+            process_exploration_turn(db, "J'inspecte l'insigne trouvée", ollama_cfg, rng=rng)
+
+        self.assertEqual(len(captured), 1)
+        prompt = captured[0]
+        self.assertIn("AUCUN COMBAT EN COURS", prompt)
+        self.assertIn("Maraudeur Orc (MORT / VAINCU, 0/", prompt)
+        self.assertIn("Traqueur des Marais (MORT / VAINCU, 0/", prompt)
+        self.assertIn("Victoire !", prompt)
+
+    def test_level_up_unlocks_abilities_and_second_wind_works_in_combat(self) -> None:
+        db, _ = create_campaign(
+            title="Test Level Up",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["aldric"],
+            llm_provider="offline",
+            saves_dir=self.saves_dir,
+        )
+        player = db.get_player()
+        assert player is not None
+        # Give Kaelen 250 XP so defeating a ruin_scavenger (+75 XP) triggers Level 2
+        db.update_character(player["id"], xp=250)
+
+        cfg = LLMConfig(provider="offline")
+        rng = random.Random(9)
+        trigger_encounter(db, ["ruin_scavenger"], cfg, rng=rng)
+        st = db.get_full_state()
+        assert st["combat"] is not None
+        for enemy in st["combat"]["enemies"]:
+            if enemy["is_alive"]:
+                db.update_character(enemy["id"], hp=1)
+
+        for _ in range(10):
+            st = db.get_full_state()
+            if not st["combat"]:
+                break
+            living = [e for e in st["combat"]["enemies"] if e["is_alive"]]
+            if not living:
+                break
+            process_combat_turn(db, "attack", cfg, target_id=living[0]["id"], rng=rng)
+
+        st = db.get_full_state()
+        p = st["player"]
+        self.assertEqual(p["level"], 2)
+        ability_keys = [a["key"] for a in p["abilities"]]
+        self.assertIn("power_strike", ability_keys)
+        self.assertIn("second_wind", ability_keys)
+        self.assertEqual(p["next_feature"]["level"], 3)
+        self.assertTrue(any(h["actor_name"] == "Montée de Niveau" and "Second Souffle" in h["content"] for h in st["history"]))
+
+        # Verify Second Souffle works as an active combat ability at Level 2
+        db.update_character(p["id"], hp=10)
+        trigger_encounter(db, ["orc_marauder"], cfg, rng=random.Random(3))
+        before_hp = db.get_player()["hp"]  # type: ignore[index]
+        res = process_combat_turn(db, "ability", cfg, ability_key="second_wind", rng=random.Random(3))
+        first_ev = res["combat_result"]["events"][0]
+        self.assertEqual(first_ev["event_type"], "heal")
+        self.assertEqual(first_ev["action_label"], "Second Souffle")
+        self.assertGreater(first_ev["target_hp_after"], before_hp)
+
+    def test_llm_misspelled_narration_key_and_truncated_json_never_leak_raw_json(self) -> None:
+        db, _ = create_campaign(
+            title="Test Typo JSON",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["lyra"],
+            llm_provider="ollama",
+            llm_model="gemma4:26b",
+            saves_dir=self.saves_dir,
+        )
+        typo_reply = json.dumps(
+            {
+                "narressation": "Vous approchez le lambeau de parchemin de votre torche.",
+                "companion_speech": [{"name": "Lyra « Main-d'Ombre »", "line": "C'est un piège."}],
+                "environment_updates": {"danger_level": 4},
+                "state_changes": {},
+                "start_combat": None,
+                "suggested_actions": ["Avancer vers les casernes"],
+            }
+        )
+        cfg = LLMConfig(provider="ollama", model="gemma4:26b")
+        with patch("fractardom.engine.chat_completion", return_value=typo_reply):
+            res = process_exploration_turn(db, "Lire le rapport en détail", cfg)
+
+        st = res["state"]
+        narration_entries = [h for h in st["history"] if h["entry_type"] == "narration"]
+        self.assertEqual(narration_entries[-1]["content"], "Vous approchez le lambeau de parchemin de votre torche.")
+        self.assertEqual(st["environment"]["danger_level"], 4)
+        self.assertTrue(any(h["entry_type"] == "companion_dialogue" and "piège" in h["content"] for h in st["history"]))
+
+        # Also test truncated/malformed JSON salvage
+        broken_reply = '{\n"narressation": "Un grincement monte des profondeurs de la caserne.",\n"companion_speech": ['
+        with patch("fractardom.engine.chat_completion", return_value=broken_reply):
+            res2 = process_exploration_turn(db, "Écouter à la porte", cfg)
+        narration_entries2 = [h for h in res2["state"]["history"] if h["entry_type"] == "narration"]
+        self.assertEqual(narration_entries2[-1]["content"], "Un grincement monte des profondeurs de la caserne.")
+        self.assertFalse(narration_entries2[-1]["content"].startswith("{"))
+
+    def test_out_of_combat_healing_spells_and_potions(self) -> None:
+        from fractardom.engine import process_out_of_combat_consumable, process_out_of_combat_heal_ability
+
+        db, _ = create_campaign(
+            title="Test Soins Hors Combat",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["orin", "aldric"],
+            llm_provider="offline",
+            saves_dir=self.saves_dir,
+        )
+        player = db.get_player()
+        assert player is not None
+        companions = {c["id"]: c for c in db.get_companions()}
+        orin = companions["comp_orin"]
+
+        # Injure both Kaelen and Frère Orin, set Kaelen to Level 2 (unlocks Second Souffle)
+        db.update_character(player["id"], level=2, hp=12)
+        db.update_character(orin["id"], hp=8)
+
+        # 1. Frère Orin casts Mot de Guérison on himself out of combat
+        res_spell = process_out_of_combat_heal_ability(
+            db, caster_id=orin["id"], ability_key="healing_word", target_id=orin["id"], rng=random.Random(4)
+        )
+        orin_after = next(c for c in res_spell["state"]["companions"] if c["id"] == orin["id"])
+        self.assertGreater(orin_after["hp"], 8)
+
+        # 2. Kaelen cannot cast Second Souffle on Frère Orin (self-only)
+        with self.assertRaises(ValueError):
+            process_out_of_combat_heal_ability(
+                db, caster_id=player["id"], ability_key="second_wind", target_id=orin["id"]
+            )
+
+        # 3. Kaelen casts Second Souffle on himself out of combat
+        res_sw = process_out_of_combat_heal_ability(
+            db, caster_id=player["id"], ability_key="second_wind", target_id=player["id"], rng=random.Random(4)
+        )
+        self.assertGreater(res_sw["state"]["player"]["hp"], 12)
+
+        # 4. Kaelen gives his Potion de soins to an injured companion (Ser Aldric)
+        aldric = companions["comp_aldric"]
+        db.update_character(aldric["id"], hp=10)
+        potion = next(i for i in res_sw["state"]["player"]["inventory"] if i["item_type"] == "consumable")
+        res_pot = process_out_of_combat_consumable(
+            db, owner_id=player["id"], item_id=potion["id"], target_id=aldric["id"], rng=random.Random(4)
+        )
+        aldric_after = next(c for c in res_pot["state"]["companions"] if c["id"] == aldric["id"])
+        self.assertGreater(aldric_after["hp"], 10)
+
+        # 5. Consumable with 'None' heal_dice is sanitized and still heals cleanly
+        bad_item = db.add_item(
+            player["id"],
+            {"name": "Viande séchée", "item_type": "consumable", "heal_dice": "None"},
+        )
+        self.assertEqual(bad_item["heal_dice"], "")
+        db.update_character(aldric["id"], hp=10)
+        res_food = process_out_of_combat_consumable(
+            db, owner_id=player["id"], item_id=bad_item["id"], target_id=aldric["id"], rng=random.Random(4)
+        )
+        self.assertGreater(res_food["event"]["healed"], 0)
+
+
+class _DummyServer:
+    def __init__(self, saves_dir: Path):
+        self.saves_dir = saves_dir
+        self._locks_guard = threading.Lock()
+        self._game_locks: dict[str, threading.Lock] = {}
+        self.session_api_keys: dict[str, str] = {}
+
+    def get_game_lock(self, game_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._game_locks.get(game_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._game_locks[game_id] = lock
+            return lock
+
+
+class _FakeSocket:
+    def __init__(self, raw_request: bytes):
+        self._rfile = io.BytesIO(raw_request)
+        self._wfile = io.BytesIO()
+
+    def makefile(self, mode: str, *args, **kwargs):
+        if "r" in mode:
+            return self._rfile
+        return self._wfile
+
+    def sendall(self, data: bytes) -> None:
+        self._wfile.write(data)
+
+    def close(self) -> None:
+        pass
+
+
+class TestFractardomHTTPAPI(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.saves_dir = Path(self._tmp.name)
+        self.server = _DummyServer(saves_dir=self.saves_dir)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _raw_req(self, method: str, path: str, body: dict | None = None) -> tuple[int, bytes]:
+        payload = json.dumps(body).encode("utf-8") if body is not None else b""
+        raw_http = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: localhost\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            f"\r\n"
+        ).encode("utf-8") + payload
+        sock = _FakeSocket(raw_http)
+        FractardomRequestHandler(sock, ("127.0.0.1", 0), self.server)  # type: ignore[arg-type]
+        raw_resp = sock._wfile.getvalue()
+        header_part, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+        status_line = header_part.split(b"\r\n")[0].decode("utf-8")
+        status_code = int(status_line.split(" ")[1])
+        return status_code, resp_body
+
+    def _req(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+        status, raw = self._raw_req(method, path, body)
+        return status, json.loads(raw.decode("utf-8"))
+
+    def test_full_http_gameplay_lifecycle(self) -> None:
+        # 1. Static HTML served
+        status, html_bytes = self._raw_req("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("FRACTARDOM", html_bytes.decode("utf-8"))
+
+        # 2. Catalog
+        status, cat = self._req("GET", "/api/catalog")
+        self.assertEqual(status, 200)
+        self.assertIn("Once, the paved roads of Fractardom", cat["intro_en"])
+        self.assertGreaterEqual(len(cat["classes"]), 4)
+
+        # 3. Create campaign
+        status, created = self._req(
+            "POST",
+            "/api/games",
+            {
+                "title": "Test API",
+                "player_name": "Elowen",
+                "class_key": "pillard",
+                "companion_keys": ["aldric", "lyra"],
+                "location_key": "fer_brise",
+                "llm_provider": "offline",
+                "llm_model": "chroniqueur-local",
+            },
+        )
+        self.assertEqual(status, 201)
+        game_id = created["state"]["meta"]["id"]
+
+        # 4. Exploration turn
+        status, exp = self._req(
+            "POST",
+            f"/api/games/{game_id}/action",
+            {"input": "Je fouille les décombres du bastion."},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(exp["state"]["meta"]["turn_number"], 1)
+
+        # 5. Trigger encounter + execute combat attack
+        status, enc = self._req(
+            "POST",
+            f"/api/games/{game_id}/encounter",
+            {"enemies": ["orc_marauder", "drake_whelp"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(enc["state"]["meta"]["mode"], "combat")
+        enemy_id = enc["state"]["combat"]["enemies"][0]["id"]
+
+        status, cbt = self._req(
+            "POST",
+            f"/api/games/{game_id}/combat",
+            {
+                "action_type": "attack",
+                "target_id": enemy_id,
+                "flavor_note": "Je vise sa jambe",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(len(cbt["combat_result"]["events"]) >= 1)
+
+        # 6. Inspect SQLite DB via API
+        status, db_info = self._req("GET", f"/api/games/{game_id}/db")
+        self.assertEqual(status, 200)
+        self.assertGreater(db_info["tables"]["history_log"]["count"], 3)
+        self.assertGreater(db_info["tables"]["inventory_items"]["count"], 4)
+
+        # 7. Delete campaign (also verifies Windows SQLite file handles are properly closed!)
+        status, deleted = self._req("DELETE", f"/api/games/{game_id}")
+        self.assertEqual(status, 200)
+        self.assertTrue(deleted["deleted"])
+
+
+if __name__ == "__main__":
+    unittest.main()

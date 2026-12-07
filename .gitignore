@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Fractardom game saves (per-game SQLite databases)
+saves/*.db
+saves/*.db-journal
+saves/*.db-wal
+saves/*.db-shm
+
