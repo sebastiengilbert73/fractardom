@@ -460,6 +460,78 @@ class TestFractardomCore(unittest.TestCase):
         )
         self.assertGreater(res_food["event"]["healed"], 0)
 
+    def test_cartographer_tracks_locations_edges_combats_and_backfill(self) -> None:
+        db, state = create_campaign(
+            title="Test Cartographe",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["aldric"],
+            location_key="val_rouille",
+            llm_provider="ollama",
+            llm_model="gemma4:26b",
+            saves_dir=self.saves_dir,
+        )
+        m0 = state["map"]
+        self.assertEqual(m0["stats"]["visited"], 1)
+        self.assertGreaterEqual(m0["stats"]["rumored"], 2)
+        val_lm = next(l for l in m0["landmarks"] if l["id"] == "landmark_val_rouille")
+        self.assertTrue(val_lm["discovered"])
+
+        # Move to a new room via LLM environment_updates with direction hint
+        move_reply = json.dumps(
+            {
+                "narration": "Vous pénétrez dans la Grande Salle de la Garnison.",
+                "companion_speech": [],
+                "environment_updates": {
+                    "location_name": "Grande Salle de la Garnison",
+                    "location_description": "Une vaste salle aux dalles fissurées.",
+                    "direction": "nord",
+                    "danger_level": 3,
+                    "nearby_exits": ["Couloir des Casernes", "Les Aqueducs Eventrés de Val-Rouille"],
+                },
+                "state_changes": {},
+                "start_combat": None,
+                "suggested_actions": ["Explorer les casernes"],
+            }
+        )
+        cfg = LLMConfig(provider="ollama", model="gemma4:26b")
+        with patch("fractardom.engine.chat_completion", return_value=move_reply):
+            res = process_exploration_turn(db, "J'entre dans la garnison", cfg)
+
+        m1 = res["state"]["map"]
+        self.assertEqual(m1["stats"]["visited"], 2)
+        self.assertEqual(m1["current_node_id"], "grande_salle_de_la_garnison")
+        self.assertTrue(any(e["discovered"] for e in m1["edges"]))
+
+        # Win a combat in this room -> increments combats_won on the map node
+        rng = random.Random(7)
+        off_cfg = LLMConfig(provider="offline")
+        trigger_encounter(db, ["ruin_scavenger"], off_cfg, rng=rng)
+        st = db.get_full_state()
+        if st["combat"]:
+            for e in st["combat"]["enemies"]:
+                if e["is_alive"]:
+                    db.update_character(e["id"], hp=1)
+            for _ in range(8):
+                st = db.get_full_state()
+                if not st["combat"]:
+                    break
+                living = [e for e in st["combat"]["enemies"] if e["is_alive"]]
+                if not living:
+                    break
+                process_combat_turn(db, "attack", off_cfg, target_id=living[0]["id"], rng=rng)
+
+        cur_node = next(n for n in db.get_map_state()["nodes"] if n["id"] == "grande_salle_de_la_garnison")
+        self.assertGreaterEqual(cur_node["combats_won"], 1)
+
+        # Simulate legacy .db backfill (clear map_nodes & map_edges, ensure get_map_state rebuilds from history)
+        with db._connect() as conn:
+            conn.execute("DELETE FROM map_edges")
+            conn.execute("DELETE FROM map_nodes")
+        rebuilt = db.get_map_state()
+        self.assertGreaterEqual(rebuilt["stats"]["visited"], 2)
+        self.assertEqual(rebuilt["current_node_id"], "grande_salle_de_la_garnison")
+
 
 class _DummyServer:
     def __init__(self, saves_dir: Path):
@@ -525,10 +597,14 @@ class TestFractardomHTTPAPI(unittest.TestCase):
         return status, json.loads(raw.decode("utf-8"))
 
     def test_full_http_gameplay_lifecycle(self) -> None:
-        # 1. Static HTML served
+        # 1. Static HTML & World Map image served
         status, html_bytes = self._raw_req("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("FRACTARDOM", html_bytes.decode("utf-8"))
+
+        status, img_bytes = self._raw_req("GET", "/assets/fractardom_world_map.jpg")
+        self.assertEqual(status, 200)
+        self.assertTrue(img_bytes.startswith(b"\xff\xd8\xff"))
 
         # 2. Catalog
         status, cat = self._req("GET", "/api/catalog")

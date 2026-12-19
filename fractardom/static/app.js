@@ -15,6 +15,9 @@ const appState = {
   ollamaModels: [],
   selectedHealTargetId: null,
   highlightedHealItemId: null,
+  mapMode: "world",
+  mapFogEnabled: true,
+  selectedMapItem: null,
 };
 
 const PROVIDER_DEFAULTS = {
@@ -256,9 +259,13 @@ function renderGame() {
 
   renderPlayer(st.player, Boolean(st.combat));
   renderCompanions(st.companions || []);
+  renderMiniMap(st.map || null);
   renderEnvironment(st.environment || {});
   renderChronicle(st.history || []);
   renderDocks(st);
+  if (!$("modal-map").classList.contains("hidden")) {
+    renderMapModal();
+  }
 }
 
 function renderPlayer(p, inCombat) {
@@ -1151,6 +1158,345 @@ function openEncounterModal() {
   openModal("modal-encounter");
 }
 
+// ------------------------------------------------------------------
+// Interactive Cartographer (World Parchment Map + Local Dungeon Graph)
+// ------------------------------------------------------------------
+function buildWorldMapSvg(mapState, { interactive = false, fogEnabled = true, maskPrefix = "wm" } = {}) {
+  const W = 1600;
+  const H = 900;
+  const nodes = mapState?.nodes || [];
+  const edges = mapState?.edges || [];
+  const landmarks = mapState?.landmarks || [];
+  const currentId = mapState?.current_node_id || "";
+  const imgUrl = mapState?.world_image || "/assets/fractardom_world_map.jpg";
+  const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
+
+  const visitedNodes = nodes.filter((n) => n.discovered);
+  const currentNode = byId[currentId] || visitedNodes[visitedNodes.length - 1] || null;
+
+  // Fog of war radial cutouts over every discovered landmark and visited node
+  const cutouts = [];
+  landmarks
+    .filter((lm) => lm.discovered)
+    .forEach((lm) => {
+      cutouts.push(
+        `<circle cx="${(lm.world_x / 100) * W}" cy="${(lm.world_y / 100) * H}" r="260" fill="url(#${maskPrefix}-hole)" />`
+      );
+    });
+  visitedNodes.forEach((n) => {
+    cutouts.push(
+      `<circle cx="${(n.world_x / 100) * W}" cy="${(n.world_y / 100) * H}" r="215" fill="url(#${maskPrefix}-hole)" />`
+    );
+  });
+
+  // Dotted travel paths between discovered nodes that span different points
+  const edgeLines = edges
+    .filter((e) => e.discovered && byId[e.from_id]?.discovered && byId[e.to_id]?.discovered)
+    .map((e) => {
+      const a = byId[e.from_id];
+      const b = byId[e.to_id];
+      const x1 = (a.world_x / 100) * W;
+      const y1 = (a.world_y / 100) * H;
+      const x2 = (b.world_x / 100) * W;
+      const y2 = (b.world_y / 100) * H;
+      return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#e7c36b" stroke-width="${interactive ? 3.5 : 5}" stroke-dasharray="10 8" stroke-opacity="0.8" stroke-linecap="round" />`;
+    })
+    .join("");
+
+  // Kingdom landmarks
+  const landmarkPins = landmarks
+    .map((lm) => {
+      const cx = (lm.world_x / 100) * W;
+      const cy = (lm.world_y / 100) * H;
+      const revealed = lm.discovered || !fogEnabled;
+      const labelText = revealed ? lm.name : "Terres inexplorées";
+      const pillW = Math.min(310, Math.max(135, labelText.length * 10 + 34));
+      const labelSvg = interactive
+        ? `
+          <rect x="${cx - pillW / 2}" y="${cy + 24}" width="${pillW}" height="30" rx="7"
+            fill="${revealed ? "rgba(15, 16, 22, 0.88)" : "rgba(12, 13, 18, 0.72)"}"
+            stroke="${revealed ? "#d4aa52" : "#444a62"}" stroke-width="1.5" />
+          <text x="${cx}" y="${cy + 44}" text-anchor="middle" fill="${revealed ? "#f3e5c0" : "#8b90a3"}"
+            font-size="16" font-family="Georgia, serif" font-weight="700">${escapeHtml(labelText)}</text>`
+        : "";
+      return `
+        <g class="${interactive ? "map-node-pin" : ""}" data-map-kind="landmark" data-map-id="${escapeHtml(lm.id)}">
+          <circle cx="${cx}" cy="${cy}" r="${interactive ? 21 : 28}"
+            fill="${revealed ? "#1c1914" : "#11131b"}"
+            stroke="${revealed ? "#d4aa52" : "#555c78"}" stroke-width="${interactive ? 3 : 4}" />
+          <text x="${cx}" y="${cy + (interactive ? 7 : 10)}" text-anchor="middle" font-size="${interactive ? 20 : 28}">${revealed ? lm.icon : "❓"}</text>
+          ${labelSvg}
+        </g>`;
+    })
+    .join("");
+
+  // Visited campaign nodes (distinct small pins + pulsing gold beacon for current location)
+  const nodePins = visitedNodes
+    .map((n) => {
+      const cx = (n.world_x / 100) * W;
+      const cy = (n.world_y / 100) * H;
+      const isCurrent = n.id === currentId;
+      const pulse = isCurrent
+        ? `<circle class="map-pulse-ring" cx="${cx}" cy="${cy}" r="${interactive ? 24 : 36}" fill="none" stroke="#ffd873" stroke-width="${interactive ? 4 : 6}" />`
+        : "";
+      const battleTag =
+        interactive && n.combats_won > 0
+          ? `<circle cx="${cx + 15}" cy="${cy - 15}" r="11" fill="#8f2424" stroke="#f2b8b8" stroke-width="1.5" />
+             <text x="${cx + 15}" y="${cy - 11}" text-anchor="middle" font-size="11">⚔️</text>`
+          : "";
+      const currentTag =
+        interactive && isCurrent
+          ? `<rect x="${cx - 64}" y="${cy - 52}" width="128" height="24" rx="12" fill="#d4aa52" />
+             <text x="${cx}" y="${cy - 36}" text-anchor="middle" fill="#12100d" font-size="13" font-weight="800">VOUS ÊTES ICI</text>`
+          : "";
+      return `
+        <g class="${interactive ? "map-node-pin" : ""}" data-map-kind="node" data-map-id="${escapeHtml(n.id)}">
+          ${pulse}
+          <circle cx="${cx}" cy="${cy}" r="${isCurrent ? (interactive ? 14 : 22) : (interactive ? 9 : 13)}"
+            fill="${isCurrent ? "#f5c555" : "#c79a42"}"
+            stroke="#14110c" stroke-width="3" />
+          ${battleTag}
+          ${currentTag}
+        </g>`;
+    })
+    .join("");
+
+  const fogOverlay = fogEnabled
+    ? `<rect x="0" y="0" width="${W}" height="${H}" fill="rgba(8, 10, 16, 0.80)" mask="url(#${maskPrefix}-fog)" pointer-events="none" />`
+    : "";
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Carte du royaume de Fractardom">
+      <defs>
+        <radialGradient id="${maskPrefix}-hole">
+          <stop offset="0%" stop-color="black" stop-opacity="1" />
+          <stop offset="68%" stop-color="black" stop-opacity="0.92" />
+          <stop offset="100%" stop-color="black" stop-opacity="0" />
+        </radialGradient>
+        <mask id="${maskPrefix}-fog">
+          <rect x="0" y="0" width="${W}" height="${H}" fill="white" />
+          ${cutouts.join("")}
+        </mask>
+      </defs>
+      <image href="${escapeHtml(imgUrl)}" x="0" y="0" width="${W}" height="${H}" preserveAspectRatio="xMidYMid slice" />
+      ${fogOverlay}
+      ${edgeLines}
+      ${landmarkPins}
+      ${nodePins}
+    </svg>`;
+}
+
+function buildLocalMapSvg(mapState) {
+  const nodes = mapState?.nodes || [];
+  const edges = mapState?.edges || [];
+  const currentId = mapState?.current_node_id || "";
+  if (!nodes.length) {
+    return `<div style="display:grid;place-items:center;height:100%" class="muted">Aucun lieu cartographié pour l'instant.</div>`;
+  }
+
+  const SCALE = 210;
+  const coords = nodes.map((n) => ({
+    ...n,
+    px: Number(n.local_x || 0) * SCALE,
+    py: Number(n.local_y || 0) * SCALE,
+  }));
+  const byId = Object.fromEntries(coords.map((n) => [n.id, n]));
+
+  const xs = coords.map((n) => n.px);
+  const ys = coords.map((n) => n.py);
+  const padX = 240;
+  const padY = 175;
+  const minX = Math.min(...xs) - padX;
+  const maxX = Math.max(...xs) + padX;
+  const minY = Math.min(...ys) - padY;
+  const maxY = Math.max(...ys) + padY;
+  const width = Math.max(760, maxX - minX);
+  const height = Math.max(430, maxY - minY);
+  const viewMinX = (minX + maxX) / 2 - width / 2;
+  const viewMinY = (minY + maxY) / 2 - height / 2;
+
+  const edgeSvg = edges
+    .map((e) => {
+      const a = byId[e.from_id];
+      const b = byId[e.to_id];
+      if (!a || !b) return "";
+      const bothVisited = a.discovered && b.discovered;
+      return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}"
+        stroke="${bothVisited ? "#d4aa52" : "#5e657d"}"
+        stroke-width="${bothVisited ? 3.5 : 2.2}"
+        stroke-dasharray="${bothVisited ? "none" : "8 7"}"
+        stroke-opacity="${bothVisited ? 0.85 : 0.65}" />`;
+    })
+    .join("");
+
+  const nodesSvg = coords
+    .map((n) => {
+      const isCurrent = n.id === currentId;
+      const isVisited = Boolean(n.discovered);
+      const label = n.name.length > 28 ? `${n.name.slice(0, 26)}…` : n.name;
+      const boxW = Math.max(150, Math.min(250, label.length * 8.2 + 34));
+      const pulse = isCurrent
+        ? `<circle class="map-pulse-ring" cx="${n.px}" cy="${n.py}" r="34" fill="none" stroke="#ffd873" stroke-width="3.5" />`
+        : "";
+      const battleBadge =
+        n.combats_won > 0
+          ? `<circle cx="${n.px + 25}" cy="${n.py - 22}" r="13" fill="#8f2424" stroke="#ffb3b3" stroke-width="1.5" />
+             <text x="${n.px + 25}" y="${n.py - 18}" text-anchor="middle" font-size="12">⚔️</text>`
+          : "";
+      const dangerSkulls = isVisited ? "💀".repeat(Math.max(1, Math.min(5, Number(n.danger_level || 1)))) : "Inexploré";
+
+      return `
+        <g class="map-node-pin" data-map-kind="node" data-map-id="${escapeHtml(n.id)}">
+          ${pulse}
+          <circle cx="${n.px}" cy="${n.py}" r="${isCurrent ? 30 : 25}"
+            fill="${isCurrent ? "#2f2616" : isVisited ? "#1b1d27" : "#11131b"}"
+            stroke="${isCurrent ? "#f5c555" : isVisited ? "#b89042" : "#555c78"}"
+            stroke-width="${isCurrent ? 4 : 2.5}"
+            stroke-dasharray="${isVisited ? "none" : "6 4"}" />
+          <text x="${n.px}" y="${n.py + 8}" text-anchor="middle" font-size="22">${isVisited ? n.icon : "❔"}</text>
+          ${battleBadge}
+          <rect x="${n.px - boxW / 2}" y="${n.py + 35}" width="${boxW}" height="42" rx="7"
+            fill="${isCurrent ? "rgba(38, 30, 16, 0.94)" : "rgba(16, 18, 26, 0.9)"}"
+            stroke="${isCurrent ? "#f5c555" : isVisited ? "#3a3f54" : "#2c3144"}" stroke-width="1.4" />
+          <text x="${n.px}" y="${n.py + 54}" text-anchor="middle"
+            fill="${isCurrent ? "#ffe39a" : isVisited ? "#e8e3d6" : "#9b978d"}"
+            font-size="13" font-family="Georgia, serif" font-weight="700">${escapeHtml(label)}</text>
+          <text x="${n.px}" y="${n.py + 70}" text-anchor="middle" fill="#9b978d" font-size="10.5">${escapeHtml(dangerSkulls)}</text>
+        </g>`;
+    })
+    .join("");
+
+  return `
+    <svg viewBox="${viewMinX} ${viewMinY} ${width} ${height}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Plan des lieux explorés">
+      <defs>
+        <pattern id="parchment-grid" width="60" height="60" patternUnits="userSpaceOnUse">
+          <path d="M 60 0 L 0 0 0 60" fill="none" stroke="rgba(212, 170, 82, 0.07)" stroke-width="1" />
+        </pattern>
+      </defs>
+      <rect x="${viewMinX}" y="${viewMinY}" width="${width}" height="${height}" fill="url(#parchment-grid)" />
+      ${edgeSvg}
+      ${nodesSvg}
+    </svg>`;
+}
+
+function renderMiniMap(mapState) {
+  const container = $("minimap-container");
+  const badge = $("map-stats-badge");
+  if (!container || !mapState) return;
+  const visited = mapState.stats?.visited ?? 0;
+  badge.textContent = `${visited} lieu${visited > 1 ? "x" : ""}`;
+  container.innerHTML = buildWorldMapSvg(mapState, {
+    interactive: false,
+    fogEnabled: true,
+    maskPrefix: "mini",
+  });
+}
+
+function openMapModal(mode = null) {
+  if (!appState.state?.map) {
+    alert("Chargez ou créez d'abord une partie pour consulter la carte.");
+    return;
+  }
+  if (mode) appState.mapMode = mode;
+  const mapState = appState.state.map;
+  const currentNode = (mapState.nodes || []).find((n) => n.id === mapState.current_node_id);
+  appState.selectedMapItem = currentNode ? { kind: "node", data: currentNode } : null;
+  renderMapModal();
+  openModal("modal-map");
+}
+
+function renderMapModal() {
+  const mapState = appState.state?.map;
+  if (!mapState) return;
+
+  const stats = mapState.stats || {};
+  $("map-modal-subtitle").textContent =
+    `${stats.visited || 0} lieu(x) exploré(s) • ${stats.rumored || 0} passage(s) repéré(s) • ` +
+    `${stats.landmarks_discovered || 0}/${stats.landmarks_total || 7} régions du royaume révélées`;
+
+  const isWorld = appState.mapMode === "world";
+  $("tab-map-world").classList.toggle("active", isWorld);
+  $("tab-map-local").classList.toggle("active", !isWorld);
+  $("fog-toggle-wrap").classList.toggle("hidden", !isWorld);
+  $("toggle-fog").checked = appState.mapFogEnabled;
+
+  const wrap = $("map-canvas-wrap");
+  wrap.innerHTML = isWorld
+    ? buildWorldMapSvg(mapState, {
+        interactive: true,
+        fogEnabled: appState.mapFogEnabled,
+        maskPrefix: "modal",
+      })
+    : buildLocalMapSvg(mapState);
+
+  wrap.querySelectorAll("[data-map-id]").forEach((pin) => {
+    pin.addEventListener("click", () => {
+      const kind = pin.dataset.mapKind;
+      const id = pin.dataset.mapId;
+      if (kind === "landmark") {
+        const lm = (mapState.landmarks || []).find((l) => l.id === id);
+        if (lm) appState.selectedMapItem = { kind: "landmark", data: lm };
+      } else {
+        const node = (mapState.nodes || []).find((n) => n.id === id);
+        if (node) appState.selectedMapItem = { kind: "node", data: node };
+      }
+      renderMapDetail();
+    });
+  });
+
+  renderMapDetail();
+}
+
+function renderMapDetail() {
+  const card = $("map-detail-card");
+  const sel = appState.selectedMapItem;
+  const mapState = appState.state?.map;
+  if (!card || !sel || !mapState) return;
+
+  const d = sel.data;
+  const isCurrent = sel.kind === "node" && d.id === mapState.current_node_id;
+  const isVeiledLandmark = sel.kind === "landmark" && !d.discovered && appState.mapFogEnabled;
+  const inCombat = Boolean(appState.state?.combat);
+
+  const title = isVeiledLandmark ? "❓ Terres inexplorées" : `${d.icon || "📍"} ${d.name}`;
+  const desc = isVeiledLandmark
+    ? "Cette région de Fractardom est encore voilée par le brouillard de guerre. Explorez les marches pour la révéler."
+    : d.description || (d.discovered ? "Lieu exploré lors de votre chronique." : "Passage repéré mais pas encore exploré.");
+
+  const metaBits = [];
+  if (!isVeiledLandmark && d.region) metaBits.push(d.region);
+  if (!isVeiledLandmark && d.danger_level) metaBits.push(`Danger ${"💀".repeat(Math.min(5, d.danger_level))}`);
+  if (sel.kind === "node" && d.discovered) metaBits.push(`Visité ${d.visited_count}x`);
+  if (sel.kind === "node" && d.combats_won > 0) metaBits.push(`⚔️ ${d.combats_won} victoire(s)`);
+  if (isCurrent) metaBits.push("📍 Position actuelle");
+
+  const canTravel = !inCombat && !isCurrent && !isVeiledLandmark && appState.state?.meta?.mode === "exploration";
+  const travelBtn = canTravel
+    ? `<button type="button" class="btn btn-primary btn-xs" id="btn-map-travel">🧭 S'y rendre</button>`
+    : "";
+
+  card.innerHTML = `
+    <div class="map-detail-info">
+      <div class="map-detail-title">${escapeHtml(title)}</div>
+      <div class="map-detail-meta">${escapeHtml(metaBits.join(" • "))}</div>
+      <div style="font-size:12.5px;margin-top:3px;color:#d6cfbe">${escapeHtml(desc)}</div>
+    </div>
+    ${travelBtn}
+  `;
+
+  const btn = $("btn-map-travel");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      closeModal("modal-map");
+      const inp = $("player-input");
+      if (inp) {
+        inp.value = `Je me dirige vers ${d.name}.`;
+        inp.focus();
+      }
+    });
+  }
+}
+
 function renderEncounterPicker() {
   const list = appState.catalog.bestiary || [];
   $("encounter-bestiary").innerHTML = list
@@ -1206,6 +1552,23 @@ function bindStaticEvents() {
   $("btn-new-campaign").addEventListener("click", openNew);
   $("btn-landing-new").addEventListener("click", openNew);
   $("btn-gameover-new").addEventListener("click", openNew);
+
+  $("btn-open-map").addEventListener("click", () => openMapModal("world"));
+  $("minimap-container").addEventListener("click", () => openMapModal("world"));
+  $("btn-minimap-world").addEventListener("click", () => openMapModal("world"));
+  $("btn-minimap-local").addEventListener("click", () => openMapModal("local"));
+  $("tab-map-world").addEventListener("click", () => {
+    appState.mapMode = "world";
+    renderMapModal();
+  });
+  $("tab-map-local").addEventListener("click", () => {
+    appState.mapMode = "local";
+    renderMapModal();
+  });
+  $("toggle-fog").addEventListener("change", (e) => {
+    appState.mapFogEnabled = e.target.checked;
+    renderMapModal();
+  });
 
   $("btn-open-campaigns").addEventListener("click", async () => {
     await refreshGamesList();

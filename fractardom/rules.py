@@ -802,6 +802,9 @@ def _finalize_victory(
         ended_turn=turn_number,
         summary=summary,
     )
+    env = db.get_environment()
+    if env and env.get("location_name"):
+        db.record_map_combat_victory(env["location_name"])
     db.update_meta(mode="exploration")
     return {
         "xp_gained": total_xp,

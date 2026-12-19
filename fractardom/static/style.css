@@ -1253,6 +1253,120 @@ body {
   background: rgba(63, 166, 116, 0.08);
 }
 
+/* Cartographer Mini-Map & Modal */
+.minimap-container {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-gold);
+  background: #0d0f15;
+  cursor: pointer;
+  margin-bottom: 8px;
+}
+
+.minimap-container svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.minimap-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.minimap-actions .btn {
+  flex: 1;
+}
+
+.map-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.fog-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.map-canvas-wrap {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 60vh;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border-gold);
+  background: radial-gradient(circle at center, #1d1a16 0%, #100f0d 100%);
+  position: relative;
+}
+
+.map-canvas-wrap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.map-node-pin {
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.map-node-pin:hover {
+  filter: brightness(1.18);
+}
+
+@keyframes mapPulse {
+  0% { transform: scale(1); opacity: 0.9; }
+  70% { transform: scale(1.85); opacity: 0; }
+  100% { transform: scale(1.85); opacity: 0; }
+}
+
+.map-pulse-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: mapPulse 2.2s ease-out infinite;
+}
+
+.map-detail-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  min-height: 58px;
+}
+
+.map-detail-info {
+  flex: 1;
+  min-width: 240px;
+}
+
+.map-detail-title {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  color: var(--gold);
+  margin-bottom: 2px;
+}
+
+.map-detail-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 /* DB Inspector */
 .db-tabs {
   display: flex;

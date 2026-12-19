@@ -18,6 +18,7 @@
     <div class="topbar-actions">
       <span id="db-pill" class="pill pill-muted hidden" title="Base de données SQLite de la partie"></span>
       <span id="llm-pill" class="pill pill-gold hidden" title="Fournisseur LLM actif"></span>
+      <button class="btn btn-ghost" id="btn-open-map" type="button">🗺️ Carte</button>
       <button class="btn btn-ghost" id="btn-open-campaigns" type="button">📜 Parties</button>
       <button class="btn btn-ghost" id="btn-open-llm" type="button">🤖 LLM</button>
       <button class="btn btn-ghost" id="btn-open-db" type="button">🗄️ Base SQLite</button>
@@ -167,8 +168,20 @@
         </div>
       </section>
 
-      <!-- RIGHT COLUMN: Environment & Quests -->
+      <!-- RIGHT COLUMN: Map, Environment & Quests -->
       <aside class="sidebar sidebar-right">
+        <section class="panel" id="minimap-panel">
+          <div class="panel-header">
+            <h3>🗺️ Cartographe</h3>
+            <span id="map-stats-badge" class="badge">1 lieu</span>
+          </div>
+          <div id="minimap-container" class="minimap-container" title="Cliquer pour ouvrir la carte interactive"></div>
+          <div class="minimap-actions">
+            <button type="button" class="btn btn-xs btn-gold" id="btn-minimap-world">🌍 Royaume</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-minimap-local">🧭 Plan local</button>
+          </div>
+        </section>
+
         <section class="panel" id="environment-panel">
           <div class="panel-header">
             <h3>Environnement</h3>
@@ -386,6 +399,38 @@
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close-modal="modal-heal">Fermer</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Interactive Cartographer (World Map + Local Dungeon Graph) -->
+  <div id="modal-map" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-map"></div>
+    <div class="modal-box modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3>🗺️ Cartographe de Fractardom</h3>
+          <small id="map-modal-subtitle" class="muted"></small>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal="modal-map">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="map-toolbar">
+          <div class="btn-group">
+            <button type="button" class="btn btn-xs btn-ghost active" id="tab-map-world">🌍 Carte du Royaume</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="tab-map-local">🧭 Plan des Lieux explorés</button>
+          </div>
+          <label class="fog-toggle" id="fog-toggle-wrap">
+            <input type="checkbox" id="toggle-fog" checked />
+            <span>🌫️ Brouillard de guerre</span>
+          </label>
+        </div>
+
+        <div id="map-canvas-wrap" class="map-canvas-wrap"></div>
+
+        <div id="map-detail-card" class="map-detail-card">
+          <span class="muted">Cliquez sur un lieu ou une région de la carte pour voir ses détails ou vous y rendre.</span>
         </div>
       </div>
     </div>

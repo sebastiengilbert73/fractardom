@@ -142,6 +142,36 @@ CREATE TABLE IF NOT EXISTS history_log (
     mechanical_data_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS map_nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    biome TEXT NOT NULL DEFAULT 'ruins',
+    icon TEXT NOT NULL DEFAULT '🏚️',
+    landmark_id TEXT NOT NULL DEFAULT '',
+    world_x REAL NOT NULL DEFAULT 50.0,
+    world_y REAL NOT NULL DEFAULT 50.0,
+    local_x REAL NOT NULL DEFAULT 0.0,
+    local_y REAL NOT NULL DEFAULT 0.0,
+    danger_level INTEGER NOT NULL DEFAULT 1,
+    discovered INTEGER NOT NULL DEFAULT 1,
+    visited_count INTEGER NOT NULL DEFAULT 1,
+    combats_won INTEGER NOT NULL DEFAULT 0,
+    first_turn INTEGER NOT NULL DEFAULT 0,
+    last_turn INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS map_edges (
+    from_id TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    discovered INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (from_id, to_id),
+    FOREIGN KEY (from_id) REFERENCES map_nodes(id) ON DELETE CASCADE,
+    FOREIGN KEY (to_id) REFERENCES map_nodes(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_inventory_owner ON inventory_items(owner_id);
 CREATE INDEX IF NOT EXISTS idx_history_turn ON history_log(turn_number);
 """
@@ -786,6 +816,320 @@ class GameDatabase:
             return [self._deserialize_history(r) for r in rows]
 
     # ------------------------------------------------------------------
+    # Cartographer (World map + Local dungeon graph)
+    # ------------------------------------------------------------------
+    def _get_raw_map_nodes(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM map_nodes ORDER BY discovered DESC, first_turn ASC, name ASC"
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["discovered"] = bool(d["discovered"])
+                out.append(d)
+            return out
+
+    def _get_raw_map_edges(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM map_edges").fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["discovered"] = bool(d["discovered"])
+                out.append(d)
+            return out
+
+    def _upsert_map_edge(self, from_id: str, to_id: str, discovered: bool = True, label: str = "") -> None:
+        if not from_id or not to_id or from_id == to_id:
+            return
+        a, b = (from_id, to_id) if from_id < to_id else (to_id, from_id)
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT discovered FROM map_edges WHERE from_id = ? AND to_id = ?", (a, b)
+            ).fetchone()
+            if existing:
+                new_disc = 1 if (existing["discovered"] or discovered) else 0
+                conn.execute(
+                    "UPDATE map_edges SET discovered = ? WHERE from_id = ? AND to_id = ?",
+                    (new_disc, a, b),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO map_edges (from_id, to_id, label, discovered) VALUES (?, ?, ?, ?)",
+                    (a, b, label, 1 if discovered else 0),
+                )
+
+    def record_map_location(
+        self,
+        *,
+        name: str,
+        region: str = "",
+        description: str = "",
+        danger_level: int = 1,
+        turn_number: int = 0,
+        previous_location_name: str = "",
+        direction_hint: str = "",
+        nearby_exits: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Record a visited location on both the Kingdom world map and the local dungeon graph."""
+        from .cartographer import (
+            compute_local_coords,
+            compute_world_coords,
+            infer_biome_and_icon,
+            slugify_location,
+        )
+
+        clean_name = (name or "").strip()
+        if not clean_name:
+            return {}
+
+        node_id = slugify_location(clean_name)
+        existing_nodes = self._get_raw_map_nodes()
+        by_id = {n["id"]: n for n in existing_nodes}
+        prev_id = slugify_location(previous_location_name) if previous_location_name else ""
+        parent_node = by_id.get(prev_id) if prev_id and prev_id != node_id else None
+        if parent_node is None and existing_nodes:
+            # Fallback to most recently visited node as parent
+            visited = [n for n in existing_nodes if n["discovered"] and n["id"] != node_id]
+            if visited:
+                parent_node = max(visited, key=lambda n: (n["last_turn"], n["visited_count"]))
+
+        biome, icon = infer_biome_and_icon(clean_name, region, description)
+
+        if node_id in by_id:
+            node = by_id[node_id]
+            new_visits = int(node["visited_count"]) + (1 if not node["discovered"] or prev_id != node_id else 0)
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE map_nodes
+                    SET name = ?, region = COALESCE(NULLIF(?, ''), region),
+                        description = COALESCE(NULLIF(?, ''), description),
+                        biome = ?, icon = ?, danger_level = ?,
+                        discovered = 1, visited_count = ?, last_turn = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_name,
+                        region,
+                        description,
+                        biome,
+                        icon,
+                        max(1, min(5, int(danger_level))),
+                        max(1, new_visits),
+                        int(turn_number),
+                        node_id,
+                    ),
+                )
+        else:
+            wx, wy, lm_id = compute_world_coords(clean_name, region, description, existing_nodes)
+            lx, ly = compute_local_coords(parent_node, existing_nodes, direction_hint=direction_hint)
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO map_nodes (
+                        id, name, region, description, biome, icon, landmark_id,
+                        world_x, world_y, local_x, local_y, danger_level,
+                        discovered, visited_count, combats_won, first_turn, last_turn
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, ?, ?)
+                    """,
+                    (
+                        node_id,
+                        clean_name,
+                        region,
+                        description,
+                        biome,
+                        icon,
+                        lm_id,
+                        wx,
+                        wy,
+                        lx,
+                        ly,
+                        max(1, min(5, int(danger_level))),
+                        int(turn_number),
+                        int(turn_number),
+                    ),
+                )
+
+        if parent_node:
+            self._upsert_map_edge(parent_node["id"], node_id, discovered=True)
+
+        # Register nearby exits as rumored (unexplored) connected nodes on the local graph
+        if nearby_exits:
+            cur_nodes = self._get_raw_map_nodes()
+            cur_by_id = {n["id"]: n for n in cur_nodes}
+            cur_node = cur_by_id.get(node_id)
+            for raw_exit in nearby_exits[:5]:
+                # Split comma-joined strings gracefully if an LLM lumped exits together
+                parts = [p.strip() for p in str(raw_exit).split(",") if p.strip()]
+                for exit_name in parts[:3]:
+                    if len(exit_name) < 3:
+                        continue
+                    exit_id = slugify_location(exit_name)
+                    if exit_id == node_id:
+                        continue
+                    if exit_id not in cur_by_id:
+                        eb, ei = infer_biome_and_icon(exit_name, region, "")
+                        ewx, ewy, elm_id = compute_world_coords(exit_name, region, "", cur_nodes)
+                        elx, ely = compute_local_coords(cur_node, cur_nodes)
+                        with self._connect() as conn:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO map_nodes (
+                                    id, name, region, description, biome, icon, landmark_id,
+                                    world_x, world_y, local_x, local_y, danger_level,
+                                    discovered, visited_count, combats_won, first_turn, last_turn
+                                ) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)
+                                """,
+                                (
+                                    exit_id,
+                                    exit_name[:70],
+                                    region,
+                                    eb,
+                                    ei,
+                                    elm_id,
+                                    ewx,
+                                    ewy,
+                                    elx,
+                                    ely,
+                                    max(1, min(5, int(danger_level))),
+                                    int(turn_number),
+                                    int(turn_number),
+                                ),
+                            )
+                        new_exit_dict = {
+                            "id": exit_id,
+                            "world_x": ewx,
+                            "world_y": ewy,
+                            "local_x": elx,
+                            "local_y": ely,
+                            "discovered": False,
+                        }
+                        cur_nodes.append(new_exit_dict)
+                        cur_by_id[exit_id] = new_exit_dict
+                    self._upsert_map_edge(node_id, exit_id, discovered=bool(cur_by_id[exit_id].get("discovered")))
+
+        updated = {n["id"]: n for n in self._get_raw_map_nodes()}.get(node_id, {})
+        return updated
+
+    def record_map_combat_victory(self, location_name: str) -> None:
+        from .cartographer import slugify_location
+
+        if not location_name:
+            return
+        node_id = slugify_location(location_name)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE map_nodes SET combats_won = combats_won + 1 WHERE id = ?",
+                (node_id,),
+            )
+
+    def ensure_map_seeded(self) -> None:
+        """Backfill map_nodes for existing campaigns created before the Cartographer existed."""
+        if self._get_raw_map_nodes():
+            return
+        env = self.get_environment()
+        if not env or not env.get("location_name"):
+            return
+
+        region = env.get("region", "Fractardom")
+        prev_name = ""
+
+        # Replay historical location changes recorded in history_log
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT turn_number, entry_type, content, mechanical_data_json FROM history_log ORDER BY id ASC"
+            ).fetchall()
+
+        for row in rows:
+            mech = _safe_json_loads(row["mechanical_data_json"], {})
+            turn_num = int(row["turn_number"])
+            if row["entry_type"] == "narration" and turn_num == 0:
+                m = re.search(r"\*\*(.+?)\*\*", row["content"] or "")
+                if m:
+                    start_loc = m.group(1).strip()
+                    self.record_map_location(
+                        name=start_loc,
+                        region=region,
+                        danger_level=int(env.get("danger_level", 2)),
+                        turn_number=0,
+                    )
+                    prev_name = start_loc
+            effects = mech.get("effects") if isinstance(mech, dict) else None
+            if isinstance(effects, list):
+                for eff in effects:
+                    if isinstance(eff, dict) and eff.get("type") == "environment":
+                        upd = eff.get("updates") or {}
+                        loc = upd.get("location_name")
+                        if loc:
+                            self.record_map_location(
+                                name=str(loc),
+                                region=str(upd.get("region") or region),
+                                description=str(upd.get("location_description") or ""),
+                                danger_level=parse_int(upd.get("danger_level"), int(env.get("danger_level", 2))),
+                                turn_number=turn_num,
+                                previous_location_name=prev_name,
+                            )
+                            prev_name = str(loc)
+
+        # Ensure current environment location & its exits are recorded
+        meta = self.get_meta()
+        self.record_map_location(
+            name=env["location_name"],
+            region=region,
+            description=env.get("location_description", ""),
+            danger_level=int(env.get("danger_level", 2)),
+            turn_number=int(meta.get("turn_number", 0)),
+            previous_location_name=prev_name,
+            nearby_exits=env.get("nearby_exits", []),
+        )
+
+    def get_map_state(self) -> dict[str, Any]:
+        from .cartographer import KINGDOM_LANDMARKS, slugify_location
+
+        self.ensure_map_seeded()
+        env = self.get_environment()
+        current_id = slugify_location(env.get("location_name", "")) if env else ""
+        nodes = self._get_raw_map_nodes()
+        edges = self._get_raw_map_edges()
+
+        discovered_landmarks = {n["landmark_id"] for n in nodes if n["discovered"] and n.get("landmark_id")}
+        landmarks = []
+        for lm in KINGDOM_LANDMARKS:
+            landmarks.append(
+                {
+                    "id": lm["id"],
+                    "key": lm["key"],
+                    "name": lm["name"],
+                    "region": lm["region"],
+                    "description": lm["description"],
+                    "biome": lm["biome"],
+                    "icon": lm["icon"],
+                    "world_x": lm["world_x"],
+                    "world_y": lm["world_y"],
+                    "danger_level": lm["danger_level"],
+                    "discovered": lm["id"] in discovered_landmarks,
+                }
+            )
+
+        visited_count = sum(1 for n in nodes if n["discovered"])
+        rumored_count = sum(1 for n in nodes if not n["discovered"])
+        return {
+            "world_image": "/assets/fractardom_world_map.jpg",
+            "current_node_id": current_id,
+            "nodes": nodes,
+            "edges": edges,
+            "landmarks": landmarks,
+            "stats": {
+                "visited": visited_count,
+                "rumored": rumored_count,
+                "landmarks_discovered": len(discovered_landmarks),
+                "landmarks_total": len(KINGDOM_LANDMARKS),
+            },
+        }
+
+    # ------------------------------------------------------------------
     # Composite snapshots & DB inspection
     # ------------------------------------------------------------------
     def get_full_state(self, history_limit: int = 80) -> dict[str, Any]:
@@ -795,6 +1139,7 @@ class GameDatabase:
             "player": self.get_player(),
             "companions": self.get_companions(only_in_party=True),
             "combat": self.get_active_combat(),
+            "map": self.get_map_state(),
             "history": self.get_history(limit=history_limit),
         }
 
@@ -805,6 +1150,8 @@ class GameDatabase:
             "characters",
             "inventory_items",
             "combat_sessions",
+            "map_nodes",
+            "map_edges",
             "history_log",
         ]
         result: dict[str, Any] = {

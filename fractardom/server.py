@@ -120,10 +120,15 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
             return
         mime, _ = mimetypes.guess_type(str(file_path))
         content = file_path.read_bytes()
+        mime_type = mime or "application/octet-stream"
+        if mime_type.startswith("text/") or mime_type in ("application/javascript", "application/json", "image/svg+xml"):
+            content_type = f"{mime_type}; charset=utf-8"
+        else:
+            content_type = mime_type
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "public, max-age=3600" if mime_type.startswith("image/") else "no-cache")
         self.end_headers()
         self.wfile.write(content)
 

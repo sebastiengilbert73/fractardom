@@ -163,6 +163,15 @@ def create_campaign(
             + "La pluie martèle la pierre brisée. Que décidez-vous de faire ?"
         )
 
+    db.record_map_location(
+        name=loc["location_name"],
+        region=loc.get("region", "Fractardom"),
+        description=loc.get("location_description", ""),
+        danger_level=int(loc.get("danger_level", 2)),
+        turn_number=0,
+        nearby_exits=loc.get("nearby_exits", []),
+    )
+
     db.add_history(
         turn_number=0,
         entry_type="narration",
@@ -197,12 +206,16 @@ def _format_state_for_prompt(db: GameDatabase) -> str:
             parts.append(f"{it['name']}{qty}{tag}")
         return ", ".join(parts)
 
+    map_state = state.get("map") or {}
+    visited_places = [n["name"] for n in map_state.get("nodes", []) if n.get("discovered")]
+
     lines = [
         "=== ENVIRONNEMENT ===",
         f"Région : {env.get('region')}",
         f"Lieu : {env.get('location_name')} — {env.get('location_description')}",
         f"Météo : {env.get('weather')} | Moment : {env.get('time_of_day')} (Jour {env.get('day_number')}) | Niveau de danger : {env.get('danger_level')} (entier de 1 à 5)",
         f"Issues proches : {', '.join(env.get('nearby_exits', []))}",
+        f"Lieux déjà cartographiés : {', '.join(visited_places[:12]) or env.get('location_name')}",
         f"Quêtes actives : {' ; '.join(env.get('active_quests', []))}",
         "",
         "=== JOUEUR ===",
@@ -292,6 +305,7 @@ RÈGLES ABSOLUES :
   "environment_updates": {{
     "location_name": null,
     "location_description": null,
+    "direction": null,
     "weather": null,
     "time_of_day": null,
     "danger_level": null,
@@ -599,13 +613,30 @@ def _apply_exploration_effects(
     mechanical_notes: list[dict[str, Any]] = []
     player = db.get_player()
 
-    # 1. Environment updates
+    # 1. Environment updates + Cartographer sync
     env_upd = gm_data.get("environment_updates")
     if isinstance(env_upd, dict):
-        clean_env = {k: v for k, v in env_upd.items() if v is not None and v != ""}
+        prev_env = db.get_environment()
+        direction_hint = str(env_upd.get("direction") or "").strip()
+        clean_env = {
+            k: v
+            for k, v in env_upd.items()
+            if k != "direction" and v is not None and v != ""
+        }
         if clean_env:
-            db.update_environment(clean_env)
+            updated_env = db.update_environment(clean_env)
             mechanical_notes.append({"type": "environment", "updates": clean_env})
+            if updated_env.get("location_name"):
+                db.record_map_location(
+                    name=updated_env["location_name"],
+                    region=updated_env.get("region", ""),
+                    description=updated_env.get("location_description", ""),
+                    danger_level=int(updated_env.get("danger_level", 2)),
+                    turn_number=turn_number,
+                    previous_location_name=prev_env.get("location_name", ""),
+                    direction_hint=direction_hint,
+                    nearby_exits=updated_env.get("nearby_exits", []),
+                )
 
     # 2. State changes
     sc = gm_data.get("state_changes")
