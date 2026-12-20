@@ -546,6 +546,17 @@ body {
   color: var(--gold);
 }
 
+.ability-pill.exhausted {
+  border-color: rgba(201, 68, 68, 0.55);
+  background: var(--crimson-soft);
+  color: #ffb3b3;
+}
+
+.ability-box.ability-exhausted {
+  opacity: 0.72;
+  border-color: rgba(201, 68, 68, 0.35);
+}
+
 .combat-abilities-group {
   display: flex;
   flex-wrap: wrap;

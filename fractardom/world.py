@@ -1045,10 +1045,34 @@ CLASS_PROGRESSION: dict[str, list[dict[str, Any]]] = {
 }
 
 
+# Daily usage limits per active ability/spell (restored on Long Rest; +1 charge at Level 4+)
+ABILITY_BASE_DAILY_USES: dict[str, int] = {
+    "power_strike": 3,
+    "second_wind": 2,
+    "precision_shot": 3,
+    "hunters_mark": 2,
+    "fire_bolt": 4,
+    "arcane_surge": 2,
+    "sneak_strike": 3,
+    "evasive_strike": 2,
+    "lay_on_hands": 2,
+    "healing_word": 3,
+}
+
+
+def get_ability_max_uses(ability_key: str, level: int = 1) -> int:
+    """Return max daily uses for an active ability/spell (restored on Long Rest)."""
+    base = ABILITY_BASE_DAILY_USES.get((ability_key or "").strip(), 2)
+    level_bonus = 1 if int(level) >= 4 else 0
+    return base + level_bonus
+
+
 def get_character_progression(char: dict[str, Any]) -> dict[str, Any]:
-    """Return unlocked abilities and next upcoming level feature for a player or companion."""
+    """Return unlocked abilities (with daily charge tracking) and next upcoming level feature."""
     level = int(char.get("level", 1))
     base_key = str(char.get("ability_key") or "")
+    raw_uses = char.get("ability_uses")
+    used_map: dict[str, int] = raw_uses if isinstance(raw_uses, dict) else {}
     abilities: list[dict[str, Any]] = []
 
     if base_key and char.get("ability_name"):
@@ -1069,6 +1093,21 @@ def get_character_progression(char: dict[str, Any]) -> dict[str, Any]:
             abilities.append(deepcopy(feat))
         elif next_feature is None:
             next_feature = deepcopy(feat)
+
+    for ab in abilities:
+        if ab.get("kind") == "active":
+            max_uses = get_ability_max_uses(ab["key"], level)
+            used = max(0, int(used_map.get(ab["key"], 0)))
+            ab["max_uses"] = max_uses
+            ab["uses_used"] = min(max_uses, used)
+            ab["uses_remaining"] = max(0, max_uses - used)
+        else:
+            ab["max_uses"] = None
+            ab["uses_used"] = 0
+            ab["uses_remaining"] = None
+
+    if next_feature is not None and next_feature.get("kind") == "active":
+        next_feature["max_uses"] = get_ability_max_uses(next_feature["key"], max(level, int(next_feature["level"])))
 
     return {
         "abilities": abilities,

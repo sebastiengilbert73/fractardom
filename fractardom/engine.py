@@ -206,6 +206,15 @@ def _format_state_for_prompt(db: GameDatabase) -> str:
             parts.append(f"{it['name']}{qty}{tag}")
         return ", ".join(parts)
 
+    def _fmt_abilities(char: dict[str, Any]) -> str:
+        active = [a for a in (char.get("abilities") or []) if a.get("kind") == "active"]
+        if not active:
+            return "aucune"
+        return ", ".join(
+            f"{a['name']} ({a.get('uses_remaining', 0)}/{a.get('max_uses', 0)}/jour)"
+            for a in active
+        )
+
     map_state = state.get("map") or {}
     visited_places = [n["name"] for n in map_state.get("nodes", []) if n.get("discovered")]
     rumored_places = [n["name"] for n in map_state.get("nodes", []) if not n.get("discovered")]
@@ -223,6 +232,7 @@ def _format_state_for_prompt(db: GameDatabase) -> str:
         "=== JOUEUR ===",
         f"{player['name']} ({player['char_class']} Niv.{player['level']}) | PV: {player['hp']}/{player['max_hp']} | CA: {player['ac']} | Or: {player['gold']} po",
         f"Stats: FOR {player['str_stat']}, DEX {player['dex_stat']}, CON {player['con_stat']}, INT {player['int_stat']}, SAG {player['wis_stat']}, CHA {player['cha_stat']}",
+        f"Capacités/sorts (charges du jour): {_fmt_abilities(player)}",
         f"Effets: {', '.join(player['status_effects']) or 'aucun'}",
         f"Inventaire: {_fmt_inv(player['inventory'])}",
         "",
@@ -232,7 +242,7 @@ def _format_state_for_prompt(db: GameDatabase) -> str:
         for c in companions:
             status = "Vivant" if c["is_alive"] else "Inconscient"
             lines.append(
-                f"- {c['name']} ({c['char_class']}) | {status} | PV: {c['hp']}/{c['max_hp']} | CA: {c['ac']} | Loyauté: {c['loyalty']}/100 | Personnalité: {c['personality']} | Inventaire: {_fmt_inv(c['inventory'])}"
+                f"- {c['name']} ({c['char_class']}) | {status} | PV: {c['hp']}/{c['max_hp']} | CA: {c['ac']} | Loyauté: {c['loyalty']}/100 | Capacités: {_fmt_abilities(c)} | Personnalité: {c['personality']} | Inventaire: {_fmt_inv(c['inventory'])}"
             )
     else:
         lines.append("(Aucun compagnon)")
@@ -1177,11 +1187,16 @@ def process_rest(
         f"{p['name']} +{p['healed']} PV ({p['hp_after']}/{p['max_hp']})"
         for p in res["party_results"]
     )
+    extra = (
+        " ✨ Toutes les capacités et sorts du groupe sont rechargés pour la nouvelle journée."
+        if res.get("abilities_restored")
+        else ""
+    )
     db.add_history(
         turn_number=turn_number,
         entry_type="system",
         actor_name=label,
-        content=f"🔥 {label} : {details}.",
+        content=f"🔥 {label} : {details}.{extra}",
         mechanical_data=res,
     )
     return {"state": db.get_full_state(), "rest": res}

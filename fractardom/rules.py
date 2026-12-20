@@ -12,7 +12,13 @@ import re
 from typing import Any
 
 from .db import GameDatabase, ability_modifier, parse_int
-from .world import BESTIARY, CLASS_PROGRESSION, get_character_progression, get_enemy_template
+from .world import (
+    BESTIARY,
+    CLASS_PROGRESSION,
+    get_ability_max_uses,
+    get_character_progression,
+    get_enemy_template,
+)
 
 DICE_RE = re.compile(r"^\s*(\d+)d(\d+)\s*([+-]\s*\d+)?\s*$", re.IGNORECASE)
 
@@ -239,6 +245,16 @@ def _unlocked_feature_keys(char: dict[str, Any]) -> set[str]:
     return set(get_character_progression(char)["feature_keys"])
 
 
+def get_ability_remaining_uses(char: dict[str, Any], ability_key: str) -> tuple[int, int]:
+    """Return (uses_remaining, max_uses) for a character's active ability today."""
+    key = (ability_key or "").strip()
+    level = int(char.get("level", 1))
+    max_uses = get_ability_max_uses(key, level)
+    raw_uses = char.get("ability_uses")
+    used = max(0, int(raw_uses.get(key, 0))) if isinstance(raw_uses, dict) else 0
+    return max(0, max_uses - used), max_uses
+
+
 def _resolve_attack_action(
     db: GameDatabase,
     attacker: dict[str, Any],
@@ -400,32 +416,61 @@ def _resolve_ability_action(
         unlocked_map[key]["name"] if key in unlocked_map else (actor.get("ability_name") or "Capacité")
     )
 
+    is_party_actor = actor.get("role") in ("player", "companion") and bool(key)
+    remaining_before = 0
+    max_uses = 0
+    if is_party_actor:
+        remaining_before, max_uses = get_ability_remaining_uses(actor, key)
+        if remaining_before <= 0:
+            raise ValueError(
+                f"{ability_name} n'a plus d'utilisation disponible aujourd'hui (0/{max_uses}). "
+                f"Prenez un repos long pour récupérer vos capacités et sorts."
+            )
+
+    def _finalize_charge(ev: dict[str, Any]) -> dict[str, Any]:
+        if not is_party_actor:
+            return ev
+        db.consume_ability_use(actor["id"], key)
+        rem_after = max(0, remaining_before - 1)
+        ev["ability_key"] = key
+        ev["uses_remaining"] = rem_after
+        ev["max_uses"] = max_uses
+        charge_tag = (
+            f" [{rem_after}/{max_uses} rest.]"
+            if rem_after > 0
+            else f" [0/{max_uses} — repos long requis]"
+        )
+        ev["summary"] = f"{ev.get('summary', '')}{charge_tag}"
+        return ev
+
     if key == "second_wind":
         lvl = int(actor.get("level", 1))
         roll = roll_dice("1d10", rng=rng)
         total_heal = roll["total"] + lvl
         res = apply_healing(db, actor, total_heal)
-        return {
-            "event_type": "heal",
-            "action_label": ability_name,
-            "attacker_id": actor["id"],
-            "attacker_name": actor["name"],
-            "attacker_role": actor["role"],
-            "target_id": actor["id"],
-            "target_name": actor["name"],
-            "heal_roll": roll,
-            "heal_modifier": lvl,
-            "healed": res["healed"],
-            "target_hp_before": res["hp_before"],
-            "target_hp_after": res["hp_after"],
-            "target_max_hp": res["max_hp"],
-            "flavor_note": flavor_note,
-            "summary": (
-                f"{actor['name']} active {ability_name} : "
-                f"1d10({roll['total']}) +{lvl} = +{total_heal} PV → "
-                f"{actor['name']} remonte à {res['hp_after']}/{res['max_hp']} PV."
-            ),
-        }
+        return _finalize_charge(
+            {
+                "event_type": "heal",
+                "action_label": ability_name,
+                "attacker_id": actor["id"],
+                "attacker_name": actor["name"],
+                "attacker_role": actor["role"],
+                "target_id": actor["id"],
+                "target_name": actor["name"],
+                "heal_roll": roll,
+                "heal_modifier": lvl,
+                "healed": res["healed"],
+                "target_hp_before": res["hp_before"],
+                "target_hp_after": res["hp_after"],
+                "target_max_hp": res["max_hp"],
+                "flavor_note": flavor_note,
+                "summary": (
+                    f"{actor['name']} active {ability_name} : "
+                    f"1d10({roll['total']}) +{lvl} = +{total_heal} PV → "
+                    f"{actor['name']} remonte à {res['hp_after']}/{res['max_hp']} PV."
+                ),
+            }
+        )
 
     if key in ("lay_on_hands", "healing_word"):
         stat = "cha" if key == "lay_on_hands" else "wis"
@@ -442,64 +487,72 @@ def _resolve_ability_action(
         mod = max(1, get_stat_mod(actor, stat)) + lvl_bonus
         total_heal = max(2, roll["total"] + mod)
         res = apply_healing(db, heal_target, total_heal)
-        return {
-            "event_type": "heal",
-            "action_label": ability_name,
-            "attacker_id": actor["id"],
-            "attacker_name": actor["name"],
-            "attacker_role": actor["role"],
-            "target_id": heal_target["id"],
-            "target_name": heal_target["name"],
-            "heal_roll": roll,
-            "heal_modifier": mod,
-            "healed": res["healed"],
-            "target_hp_before": res["hp_before"],
-            "target_hp_after": res["hp_after"],
-            "target_max_hp": res["max_hp"],
-            "flavor_note": flavor_note,
-            "summary": (
-                f"{actor['name']} lance {ability_name} sur {heal_target['name']} : "
-                f"{dice_expr}({roll['total']}) +{mod} = +{total_heal} PV → "
-                f"{heal_target['name']} remonte à {res['hp_after']}/{res['max_hp']} PV."
-            ),
-        }
+        return _finalize_charge(
+            {
+                "event_type": "heal",
+                "action_label": ability_name,
+                "attacker_id": actor["id"],
+                "attacker_name": actor["name"],
+                "attacker_role": actor["role"],
+                "target_id": heal_target["id"],
+                "target_name": heal_target["name"],
+                "heal_roll": roll,
+                "heal_modifier": mod,
+                "healed": res["healed"],
+                "target_hp_before": res["hp_before"],
+                "target_hp_after": res["hp_after"],
+                "target_max_hp": res["max_hp"],
+                "flavor_note": flavor_note,
+                "summary": (
+                    f"{actor['name']} lance {ability_name} sur {heal_target['name']} : "
+                    f"{dice_expr}({roll['total']}) +{mod} = +{total_heal} PV → "
+                    f"{heal_target['name']} remonte à {res['hp_after']}/{res['max_hp']} PV."
+                ),
+            }
+        )
 
     if not target:
         return _resolve_defend_action(db, actor, flavor_note=flavor_note)
 
     if key == "power_strike":
-        return _resolve_attack_action(
-            db,
-            actor,
-            target,
-            attack_bonus_mod=-2,
-            bonus_damage_dice="1d6",
-            action_label=ability_name,
-            flavor_note=flavor_note,
-            rng=rng,
+        return _finalize_charge(
+            _resolve_attack_action(
+                db,
+                actor,
+                target,
+                attack_bonus_mod=-2,
+                bonus_damage_dice="1d6",
+                action_label=ability_name,
+                flavor_note=flavor_note,
+                rng=rng,
+            )
         )
     if key == "precision_shot":
-        return _resolve_attack_action(
-            db,
-            actor,
-            target,
-            attack_bonus_mod=2,
-            bonus_damage_dice="1d4",
-            action_label=ability_name,
-            flavor_note=flavor_note,
-            rng=rng,
+        return _finalize_charge(
+            _resolve_attack_action(
+                db,
+                actor,
+                target,
+                attack_bonus_mod=2,
+                bonus_damage_dice="1d4",
+                action_label=ability_name,
+                flavor_note=flavor_note,
+                rng=rng,
+            )
         )
     if key == "hunters_mark":
-        return _resolve_attack_action(
-            db,
-            actor,
-            target,
-            attack_bonus_mod=2,
-            bonus_damage_dice="1d6",
-            ignore_defend=True,
-            action_label=ability_name,
-            flavor_note=flavor_note,
-            rng=rng,
+        return _finalize_charge(
+            _resolve_attack_action(
+                db,
+                actor,
+                target,
+                attack_bonus_mod=2,
+                bonus_damage_dice="1d6",
+                ignore_defend=True,
+                action_label=ability_name,
+                flavor_note=flavor_note,
+                rng=rng,
+            )
         )
     if key == "fire_bolt":
         spell_weapon = {
@@ -509,14 +562,16 @@ def _resolve_ability_action(
             "attack_stat": "int",
             "attack_bonus": 0,
         }
-        return _resolve_attack_action(
-            db,
-            actor,
-            target,
-            weapon_override=spell_weapon,
-            action_label=ability_name,
-            flavor_note=flavor_note,
-            rng=rng,
+        return _finalize_charge(
+            _resolve_attack_action(
+                db,
+                actor,
+                target,
+                weapon_override=spell_weapon,
+                action_label=ability_name,
+                flavor_note=flavor_note,
+                rng=rng,
+            )
         )
     if key == "arcane_surge":
         spell_weapon = {
@@ -526,27 +581,31 @@ def _resolve_ability_action(
             "attack_stat": "int",
             "attack_bonus": 3,
         }
-        return _resolve_attack_action(
-            db,
-            actor,
-            target,
-            weapon_override=spell_weapon,
-            action_label=ability_name,
-            flavor_note=flavor_note,
-            rng=rng,
+        return _finalize_charge(
+            _resolve_attack_action(
+                db,
+                actor,
+                target,
+                weapon_override=spell_weapon,
+                action_label=ability_name,
+                flavor_note=flavor_note,
+                rng=rng,
+            )
         )
     if key == "sneak_strike":
         has_living_ally = any(a["id"] != actor["id"] and a["is_alive"] for a in allies)
         bonus_dice = "2d6" if "vicious_blade" in unlocked_keys else "1d6"
-        return _resolve_attack_action(
-            db,
-            actor,
-            target,
-            bonus_damage_dice=bonus_dice,
-            force_advantage=has_living_ally,
-            action_label=ability_name,
-            flavor_note=flavor_note,
-            rng=rng,
+        return _finalize_charge(
+            _resolve_attack_action(
+                db,
+                actor,
+                target,
+                bonus_damage_dice=bonus_dice,
+                force_advantage=has_living_ally,
+                action_label=ability_name,
+                flavor_note=flavor_note,
+                rng=rng,
+            )
         )
     if key == "evasive_strike":
         ev = _resolve_attack_action(
@@ -567,11 +626,13 @@ def _resolve_ability_action(
         updated_actor = add_status(db, actor, DEFENDING_STATUS)
         eff_ac, _ = get_effective_ac(updated_actor)
         ev["summary"] += f" (+ posture En Garde : CA {eff_ac})"
-        return ev
+        return _finalize_charge(ev)
 
     # Default fallback: regular attack
-    return _resolve_attack_action(
-        db, actor, target, action_label=ability_name, flavor_note=flavor_note, rng=rng
+    return _finalize_charge(
+        _resolve_attack_action(
+            db, actor, target, action_label=ability_name, flavor_note=flavor_note, rng=rng
+        )
     )
 
 
@@ -631,16 +692,19 @@ def _choose_ai_action(
         if not living_enemies:
             return _resolve_defend_action(db, actor)
 
-        # Healer companion heals injured party member below 55% HP (or downed)
-        if actor.get("ability_key") in ("lay_on_hands", "healing_word"):
-            needs_heal = [
-                c
-                for c in party
-                if c["hp"] < c["max_hp"] * 0.55 or not c["is_alive"]
-            ]
-            if needs_heal:
-                target_ally = min(needs_heal, key=lambda c: c["hp"] / max(1, c["max_hp"]))
-                return _resolve_ability_action(db, actor, target_ally, party, rng=r)
+        # Healer companion heals injured party member below 55% HP (or downed) if daily charges remain
+        comp_ability = actor.get("ability_key", "")
+        if comp_ability in ("lay_on_hands", "healing_word"):
+            rem_heal, _ = get_ability_remaining_uses(actor, comp_ability)
+            if rem_heal > 0:
+                needs_heal = [
+                    c
+                    for c in party
+                    if c["hp"] < c["max_hp"] * 0.55 or not c["is_alive"]
+                ]
+                if needs_heal:
+                    target_ally = min(needs_heal, key=lambda c: c["hp"] / max(1, c["max_hp"]))
+                    return _resolve_ability_action(db, actor, target_ally, party, rng=r)
 
         # Low HP companion uses own healing potion if available
         if actor["hp"] <= actor["max_hp"] * 0.35:
@@ -652,10 +716,11 @@ def _choose_ai_action(
             if potions:
                 return _resolve_use_item_action(db, actor, potions[0]["id"], actor, rng=r)
 
-        # Otherwise attack lowest-HP enemy (sometimes with class skill)
+        # Otherwise attack lowest-HP enemy (sometimes with class skill if daily charges remain)
         target_enemy = min(living_enemies, key=lambda e: e["hp"])
-        if actor.get("ability_key") in ("precision_shot", "power_strike", "fire_bolt", "sneak_strike"):
-            if r.random() < 0.45:
+        if comp_ability in ("precision_shot", "power_strike", "fire_bolt", "sneak_strike"):
+            rem_skill, _ = get_ability_remaining_uses(actor, comp_ability)
+            if rem_skill > 0 and r.random() < 0.45:
                 return _resolve_ability_action(db, actor, target_enemy, party, rng=r)
         return _resolve_attack_action(db, actor, target_enemy, rng=r)
 
@@ -1025,6 +1090,22 @@ def resolve_player_combat_turn(
     if not player or not player["is_alive"] or player["hp"] <= 0:
         raise ValueError("Le joueur ne peut plus agir.")
 
+    action = action_type.lower().strip()
+    # Validate daily ability charges before mutating defending status or turn state
+    if action == "ability":
+        chosen_key_pre = (ability_key or player.get("ability_key") or "").strip()
+        prog_pre = get_character_progression(player)
+        unlocked_active = {a["key"]: a for a in prog_pre["abilities"] if a.get("kind") == "active"}
+        resolved_key = chosen_key_pre if chosen_key_pre in unlocked_active else (player.get("ability_key") or "")
+        if resolved_key:
+            rem_pre, max_pre = get_ability_remaining_uses(player, resolved_key)
+            if rem_pre <= 0:
+                ab_lbl = unlocked_active.get(resolved_key, {}).get("name") or player.get("ability_name") or "Cette capacité"
+                raise ValueError(
+                    f"{ab_lbl} n'a plus d'utilisation disponible aujourd'hui (0/{max_pre}). "
+                    f"Prenez un repos long pour récupérer vos capacités et sorts."
+                )
+
     # Clear player's defending status at the start of their own turn
     player = clear_status(db, player, DEFENDING_STATUS)
     companions = db.get_companions(only_in_party=True)
@@ -1052,7 +1133,6 @@ def resolve_player_combat_turn(
                     return a
         return player
 
-    action = action_type.lower().strip()
     if action == "attack":
         attacks_count = 2 if "extra_attack" in _unlocked_feature_keys(player) else 1
         for strike_idx in range(attacks_count):
@@ -1215,7 +1295,10 @@ def apply_rest(
                 }
             )
 
+    abilities_restored = False
     if rest_type == "long":
+        db.reset_party_ability_uses()
+        abilities_restored = True
         env = db.get_environment()
         db.update_environment(
             {
@@ -1224,7 +1307,11 @@ def apply_rest(
             }
         )
 
-    return {"rest_type": rest_type, "party_results": results}
+    return {
+        "rest_type": rest_type,
+        "party_results": results,
+        "abilities_restored": abilities_restored,
+    }
 
 
 def resolve_out_of_combat_heal_ability(
@@ -1254,6 +1341,13 @@ def resolve_out_of_combat_heal_ability(
     unlocked = _unlocked_feature_keys(caster)
     if key not in unlocked:
         raise ValueError(f"{caster['name']} n'a pas encore débloqué cette capacité.")
+
+    rem, max_uses = get_ability_remaining_uses(caster, key)
+    if rem <= 0:
+        raise ValueError(
+            f"{caster['name']} n'a plus d'utilisation disponible aujourd'hui pour cette capacité (0/{max_uses}). "
+            f"Prenez un repos long pour la récupérer."
+        )
 
     if key == "second_wind":
         if target_id and target_id != caster["id"]:

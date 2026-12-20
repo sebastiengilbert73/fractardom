@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS characters (
     portrait_icon TEXT NOT NULL DEFAULT '⚔️',
     ability_name TEXT NOT NULL DEFAULT '',
     ability_description TEXT NOT NULL DEFAULT '',
-    ability_key TEXT NOT NULL DEFAULT ''
+    ability_key TEXT NOT NULL DEFAULT '',
+    ability_uses_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS inventory_items (
@@ -229,6 +230,10 @@ class GameDatabase:
     def init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Auto-migrate existing campaign databases missing newer columns
+            char_cols = {row["name"] for row in conn.execute("PRAGMA table_info(characters)").fetchall()}
+            if "ability_uses_json" not in char_cols:
+                conn.execute("ALTER TABLE characters ADD COLUMN ability_uses_json TEXT NOT NULL DEFAULT '{}'")
 
     # ------------------------------------------------------------------
     # Game metadata
@@ -395,6 +400,12 @@ class GameDatabase:
     def _deserialize_character(self, row: sqlite3.Row, include_inventory: bool = True) -> dict[str, Any]:
         d = dict(row)
         d["status_effects"] = _safe_json_loads(d.pop("status_effects_json", "[]"), [])
+        raw_uses = _safe_json_loads(d.pop("ability_uses_json", "{}"), {})
+        d["ability_uses"] = {
+            str(k): max(0, int(v))
+            for k, v in raw_uses.items()
+            if isinstance(v, (int, float))
+        } if isinstance(raw_uses, dict) else {}
         d["is_alive"] = bool(d["is_alive"])
         d["is_in_party"] = bool(d["is_in_party"])
         d["modifiers"] = {
@@ -548,6 +559,8 @@ class GameDatabase:
         for k, v in fields.items():
             if k == "status_effects":
                 updates["status_effects_json"] = json.dumps(v, ensure_ascii=False)
+            elif k == "ability_uses":
+                updates["ability_uses_json"] = json.dumps(v if isinstance(v, dict) else {}, ensure_ascii=False)
             elif k in allowed:
                 if k in ("is_alive", "is_in_party"):
                     updates[k] = 1 if v else 0
@@ -564,6 +577,22 @@ class GameDatabase:
         with self._connect() as conn:
             conn.execute(f"UPDATE characters SET {set_clause} WHERE id = ?", values)
         return self.get_character(char_id)
+
+    def consume_ability_use(self, char_id: str, ability_key: str) -> dict[str, int]:
+        char = self.get_character(char_id, include_inventory=False)
+        if not char or not ability_key:
+            return {}
+        uses = dict(char.get("ability_uses") or {})
+        uses[ability_key] = max(0, int(uses.get(ability_key, 0))) + 1
+        self.update_character(char_id, ability_uses=uses)
+        return uses
+
+    def reset_party_ability_uses(self) -> None:
+        """Restore all daily ability/spell uses for the player and in-party companions (on Long Rest)."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE characters SET ability_uses_json = '{}' WHERE role = 'player' OR (role = 'companion' AND is_in_party = 1)"
+            )
 
     def recalculate_ac(self, char_id: str) -> int:
         char = self.get_character(char_id, include_inventory=True)

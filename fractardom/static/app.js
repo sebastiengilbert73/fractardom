@@ -77,7 +77,7 @@ function setLoading(isLoading, message = "Le Maître du Jeu consulte les chroniq
     if (el) el.disabled = isLoading;
   });
   document.querySelectorAll(".combat-ability-btn").forEach((btn) => {
-    btn.disabled = isLoading;
+    btn.disabled = isLoading || btn.dataset.exhausted === "1";
   });
 }
 
@@ -363,16 +363,23 @@ function renderPlayer(p, inCombat) {
         ? [{ level: 1, key: p.ability_key, name: p.ability_name, kind: "active", description: p.ability_description }]
         : [];
       const unlockedHtml = abilities
-        .map(
-          (a) => `
-          <div class="ability-box">
+        .map((a) => {
+          const hasUses = a.kind === "active" && typeof a.max_uses === "number";
+          const rem = hasUses ? Number(a.uses_remaining ?? 0) : null;
+          const exhausted = hasUses && rem <= 0;
+          const pillText = hasUses
+            ? `⚡ ${rem}/${a.max_uses}/jour`
+            : `Niv. ${a.level} • ${a.kind === "active" ? "Actif" : "Passif"}`;
+          const pillCls = exhausted ? "exhausted" : a.kind === "active" ? "active" : "";
+          return `
+          <div class="ability-box ${exhausted ? "ability-exhausted" : ""}">
             <div class="ability-head">
               <strong>✨ ${escapeHtml(a.name)}</strong>
-              <span class="ability-pill ${a.kind === "active" ? "active" : ""}">Niv. ${a.level} • ${a.kind === "active" ? "Actif" : "Passif"}</span>
+              <span class="ability-pill ${pillCls}" title="${hasUses ? "Rechargée après un repos long" : ""}">${pillText}</span>
             </div>
             <span class="muted">${escapeHtml(a.description)}</span>
-          </div>`
-        )
+          </div>`;
+        })
         .join("");
       const nextHtml = p.next_feature
         ? `
@@ -427,11 +434,23 @@ function renderCompanions(companions) {
         ? [{ level: 1, name: c.ability_name, kind: "active", description: c.ability_description }]
         : [];
       const compAbilitiesHtml = compAbilities
-        .map(
-          (a) =>
-            `<p style="margin:4px 0;color:var(--gold)">✨ <strong>${escapeHtml(a.name)}</strong> <span class="muted">(Niv. ${a.level} • ${a.kind === "active" ? "Actif" : "Passif"})</span> : <span style="color:var(--text-main)">${escapeHtml(a.description)}</span></p>`
-        )
+        .map((a) => {
+          const hasUses = a.kind === "active" && typeof a.max_uses === "number";
+          const rem = hasUses ? Number(a.uses_remaining ?? 0) : null;
+          const exhausted = hasUses && rem <= 0;
+          const chargeBadge = hasUses
+            ? ` <span class="ability-pill ${exhausted ? "exhausted" : "active"}">⚡ ${rem}/${a.max_uses}/jour</span>`
+            : "";
+          return `<p style="margin:4px 0;color:var(--gold)">✨ <strong>${escapeHtml(a.name)}</strong>${chargeBadge} <span class="muted">(Niv. ${a.level} • ${a.kind === "active" ? "Actif" : "Passif"})</span> : <span style="color:var(--text-main)">${escapeHtml(a.description)}</span></p>`;
+        })
         .join("");
+      const activeCompCharges = compAbilities
+        .filter((a) => a.kind === "active" && typeof a.max_uses === "number")
+        .map((a) => {
+          const rem = Number(a.uses_remaining ?? 0);
+          return `<span class="ability-pill ${rem <= 0 ? "exhausted" : "active"}" title="Rechargée après un repos long">⚡ ${escapeHtml(a.name)} ${rem}/${a.max_uses}</span>`;
+        })
+        .join(" ");
       const compNextHtml = c.next_feature
         ? `<p class="muted" style="margin:4px 0;font-size:11px">🔒 Niv. ${c.next_feature.level} — ${escapeHtml(c.next_feature.name)} : ${escapeHtml(c.next_feature.description)}</p>`
         : "";
@@ -454,6 +473,7 @@ function renderCompanions(companions) {
             <div class="bar-track" style="height:6px"><div class="bar-fill bar-loyalty" style="width:${c.loyalty}%"></div></div>
           </div>
           ${tags ? `<div class="status-tags">${tags}</div>` : ""}
+          ${activeCompCharges ? `<div class="status-tags" style="margin-top:4px">${activeCompCharges}</div>` : ""}
           <details>
             <summary>Capacités &amp; inventaire (${compAbilities.length} cap., ${(c.inventory || []).length} obj.)</summary>
             <p class="muted" style="margin:6px 0">${escapeHtml(c.personality)}</p>
@@ -663,13 +683,22 @@ function renderDocks(st) {
       : [];
     const abGroup = $("combat-abilities-group");
     abGroup.innerHTML = abilityList
-      .map(
-        (a) =>
-          `<button type="button" class="btn btn-gold combat-ability-btn" data-ability-key="${escapeHtml(a.key)}" title="${escapeHtml(a.description || "")}" ${appState.busy ? "disabled" : ""}>✨ ${escapeHtml(a.name)}</button>`
-      )
+      .map((a) => {
+        const hasUses = typeof a.max_uses === "number";
+        const rem = hasUses ? Number(a.uses_remaining ?? 0) : null;
+        const exhausted = hasUses && rem <= 0;
+        const chargeSuffix = hasUses ? ` (${rem}/${a.max_uses})` : "";
+        const tip = exhausted
+          ? "Épuisée pour aujourd'hui — prenez un repos long pour la récupérer"
+          : `${a.description || ""}${hasUses ? ` (${rem}/${a.max_uses} utilisation(s) restante(s) aujourd'hui)` : ""}`;
+        return `<button type="button" class="btn ${exhausted ? "btn-ghost" : "btn-gold"} combat-ability-btn" data-ability-key="${escapeHtml(a.key)}" data-exhausted="${exhausted ? "1" : "0"}" title="${escapeHtml(tip)}" ${appState.busy || exhausted ? "disabled" : ""}>✨ ${escapeHtml(a.name)}${chargeSuffix}</button>`;
+      })
       .join("");
     abGroup.querySelectorAll(".combat-ability-btn").forEach((btn) => {
-      btn.addEventListener("click", () => submitCombatAction("ability", btn.dataset.abilityKey));
+      btn.addEventListener("click", () => {
+        if (btn.dataset.exhausted === "1") return;
+        submitCombatAction("ability", btn.dataset.abilityKey);
+      });
     });
 
     const consumables = (p.inventory || []).filter((i) => i.item_type === "consumable");
@@ -851,24 +880,37 @@ function renderHealModal() {
         const isSelfOnly = ability.key === "second_wind";
         const effectiveTarget = isSelfOnly ? caster : selectedTarget;
         const alreadyFull = effectiveTarget.hp >= effectiveTarget.max_hp;
-        const btnLabel = isSelfOnly
+        const hasUses = typeof ability.max_uses === "number";
+        const rem = hasUses ? Number(ability.uses_remaining ?? 0) : 1;
+        const exhausted = hasUses && rem <= 0;
+        const chargeBadge = hasUses
+          ? ` <span class="ability-pill ${exhausted ? "exhausted" : "active"}">⚡ ${rem}/${ability.max_uses}/jour</span>`
+          : "";
+        const btnLabel = exhausted
+          ? "Épuisée (repos long)"
+          : isSelfOnly
           ? `💚 Lancer sur ${escapeHtml(caster.name)} (soi)`
           : `💚 Lancer sur ${escapeHtml(selectedTarget.name)}`;
+        const tip = exhausted
+          ? "Plus d'utilisation disponible aujourd'hui — prenez un repos long"
+          : alreadyFull
+          ? "Déjà au maximum de PV"
+          : "";
         return `
           <div class="heal-action-row">
             <div>
-              <strong>✨ ${escapeHtml(ability.name)}</strong>
+              <strong>✨ ${escapeHtml(ability.name)}</strong>${chargeBadge}
               <span class="muted"> — par ${escapeHtml(caster.name)}</span>
               <div class="muted" style="font-size:11.5px">${escapeHtml(ability.description)}${isSelfOnly ? " (Lanceur uniquement)" : ""}</div>
             </div>
             <button
               type="button"
-              class="btn btn-xs btn-emerald"
+              class="btn btn-xs ${exhausted ? "btn-ghost" : "btn-emerald"}"
               data-cast-caster="${escapeHtml(caster.id)}"
               data-cast-key="${escapeHtml(ability.key)}"
               data-cast-target="${escapeHtml(effectiveTarget.id)}"
-              ${alreadyFull || appState.busy ? "disabled" : ""}
-              title="${alreadyFull ? "Déjà au maximum de PV" : ""}"
+              ${alreadyFull || exhausted || appState.busy ? "disabled" : ""}
+              title="${escapeHtml(tip)}"
             >${btnLabel}</button>
           </div>`;
       })

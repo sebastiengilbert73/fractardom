@@ -644,6 +644,106 @@ class TestFractardomCore(unittest.TestCase):
         edge_pairs = {(e["from_id"], e["to_id"]) for e in after["edges"]}
         self.assertIn(("couloir_de_la_garde_garnison_rouillee", "les_casernes_de_la_garnison"), edge_pairs)
 
+    def test_daily_ability_limits_short_rest_and_long_rest_recovery(self) -> None:
+        from fractardom.engine import process_out_of_combat_heal_ability
+
+        db, state = create_campaign(
+            title="Test Charges Journalieres",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["aldric", "orin"],
+            llm_provider="offline",
+            saves_dir=self.saves_dir,
+        )
+        player = state["player"]
+        ps = next(a for a in player["abilities"] if a["key"] == "power_strike")
+        self.assertEqual(ps["max_uses"], 3)
+        self.assertEqual(ps["uses_remaining"], 3)
+
+        aldric = next(c for c in state["companions"] if c["id"] == "comp_aldric")
+        loh = next(a for a in aldric["abilities"] if a["key"] == "lay_on_hands")
+        self.assertEqual(loh["max_uses"], 2)
+        self.assertEqual(loh["uses_remaining"], 2)
+
+        # 1. Exhaust Aldric's Imposition des Mains (2/day) out of combat
+        db.update_character(player["id"], hp=5)
+        process_out_of_combat_heal_ability(
+            db, caster_id=aldric["id"], ability_key="lay_on_hands", target_id=player["id"], rng=random.Random(1)
+        )
+        db.update_character(player["id"], hp=5)
+        process_out_of_combat_heal_ability(
+            db, caster_id=aldric["id"], ability_key="lay_on_hands", target_id=player["id"], rng=random.Random(2)
+        )
+        aldric_after = next(c for c in db.get_companions() if c["id"] == aldric["id"])
+        loh_after = next(a for a in aldric_after["abilities"] if a["key"] == "lay_on_hands")
+        self.assertEqual(loh_after["uses_remaining"], 0)
+
+        # 3rd cast fails cleanly
+        db.update_character(player["id"], hp=5)
+        with self.assertRaises(ValueError):
+            process_out_of_combat_heal_ability(
+                db, caster_id=aldric["id"], ability_key="lay_on_hands", target_id=player["id"], rng=random.Random(3)
+            )
+
+        # 2. Short rest does NOT restore daily abilities
+        short_res = process_rest(db, rest_type="short", rng=random.Random(4))
+        self.assertFalse(short_res["rest"]["abilities_restored"])
+        aldric_short = next(c for c in short_res["state"]["companions"] if c["id"] == aldric["id"])
+        self.assertEqual(
+            next(a for a in aldric_short["abilities"] if a["key"] == "lay_on_hands")["uses_remaining"],
+            0,
+        )
+
+        # 3. Exhaust player's Frappe Impériale (3/day) in combat; 4th attempt raises ValueError
+        cfg = LLMConfig(provider="offline")
+        rng = random.Random(15)
+        # Keep player healthy and spawn a durable enemy so we can test 3 uses in one combat
+        db.update_character(player["id"], hp=player["max_hp"])
+        trigger_encounter(db, ["elder_wyrmling"], cfg, rng=rng)
+        st = db.get_full_state()
+        assert st["combat"] is not None
+        enemy_id = st["combat"]["enemies"][0]["id"]
+        db.update_character(enemy_id, max_hp=200, hp=200)
+
+        for expected_rem in (2, 1, 0):
+            db.update_character(player["id"], hp=player["max_hp"])
+            res = process_combat_turn(db, "ability", cfg, target_id=enemy_id, ability_key="power_strike", rng=rng)
+            p_ab = next(a for a in res["state"]["player"]["abilities"] if a["key"] == "power_strike")
+            self.assertEqual(p_ab["uses_remaining"], expected_rem)
+            # Also verify companion AI (Aldric at 0 charges) did not cheat into negative uses
+            aldric_cbt = next(c for c in res["state"]["companions"] if c["id"] == aldric["id"])
+            self.assertEqual(
+                next(a for a in aldric_cbt["abilities"] if a["key"] == "lay_on_hands")["uses_remaining"],
+                0,
+            )
+
+        # 4th use of power_strike in combat is rejected
+        with self.assertRaises(ValueError):
+            process_combat_turn(db, "ability", cfg, target_id=enemy_id, ability_key="power_strike", rng=rng)
+
+        # End combat by defeating the enemy
+        db.update_character(enemy_id, hp=1)
+        for _ in range(10):
+            if not db.get_active_combat():
+                break
+            db.update_character(player["id"], hp=player["max_hp"])
+            process_combat_turn(db, "attack", cfg, target_id=enemy_id, rng=rng)
+        self.assertIsNone(db.get_active_combat())
+
+        # 4. Long rest restores ALL daily ability/spell uses for player and companions
+        long_res = process_rest(db, rest_type="long")
+        self.assertTrue(long_res["rest"]["abilities_restored"])
+        p_restored = next(a for a in long_res["state"]["player"]["abilities"] if a["key"] == "power_strike")
+        self.assertEqual(p_restored["uses_remaining"], 3)
+        aldric_restored = next(c for c in long_res["state"]["companions"] if c["id"] == aldric["id"])
+        self.assertEqual(
+            next(a for a in aldric_restored["abilities"] if a["key"] == "lay_on_hands")["uses_remaining"],
+            2,
+        )
+        self.assertTrue(
+            any("rechargés" in h["content"] for h in long_res["state"]["history"] if h["entry_type"] == "system")
+        )
+
 
 class _DummyServer:
     def __init__(self, saves_dir: Path):
