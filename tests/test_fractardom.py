@@ -532,6 +532,118 @@ class TestFractardomCore(unittest.TestCase):
         self.assertGreaterEqual(rebuilt["stats"]["visited"], 2)
         self.assertEqual(rebuilt["current_node_id"], "grande_salle_de_la_garnison")
 
+    def test_cartographer_deduplicates_articles_prefixes_typos_and_preserves_distinct_rooms(self) -> None:
+        from fractardom.cartographer import location_names_match
+
+        # Positive matches
+        self.assertEqual(location_names_match("Les Casernes de la Garnison", "Casernes de la Garnison"), "exact")
+        self.assertEqual(location_names_match("Les Casernes de la Garnison", "Caserne de la Garnison"), "exact")
+        self.assertEqual(location_names_match("Vers le Marais Profond", "Marais Profond"), "exact")
+        self.assertEqual(location_names_match("Couloir des Officiers (Bloqué)", "Couloir des Officiers"), "exact")
+        self.assertEqual(
+            location_names_match("Couloir de la Garde, Garnison Rouillée", "Couloir de la Garde, Garnies Rouillée"),
+            "typo",
+        )
+        self.assertEqual(location_names_match("Vers les Casernes", "Les Casernes de la Garnison"), "prefix")
+
+        # Negative matches (must NEVER be merged)
+        self.assertIsNone(location_names_match("Muraille Nord de la Garnison", "Muraille Sud de la Garnison"))
+        self.assertIsNone(location_names_match("Couloir de la Garde", "Couloir de la Forge"))
+        self.assertIsNone(location_names_match("Quartiers Supérieurs de la Garnison", "Quartiers Inférieurs de la Garnison"))
+        self.assertIsNone(location_names_match("Tour (Nord)", "Tour (Sud)"))
+        self.assertIsNone(location_names_match("Ancien Poste de Garde de l'Officier", "Couloir des Officiers (Bloqué)"))
+        self.assertIsNone(location_names_match("Grande Salle de la Garnison", "Les Casernes de la Garnison"))
+
+        # End-to-end live exploration deduplication
+        db, _ = create_campaign(
+            title="Test Dedup Carte",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["aldric"],
+            location_key="val_rouille",
+            llm_provider="ollama",
+            llm_model="gemma4:26b",
+            saves_dir=self.saves_dir,
+        )
+        db.record_map_location(
+            name="Les Casernes de la Garnison",
+            region="Marches Noyées de Fractardom",
+            description="Rangées de couchettes brisées.",
+            danger_level=3,
+            turn_number=2,
+            previous_location_name="Les Aqueducs Eventrés de Val-Rouille",
+            nearby_exits=["Ruines périphériques de la Garnison"],
+        )
+        db.record_map_location(
+            name="Ruines périphériques de la Garnison",
+            region="Marches Noyées de Fractardom",
+            description="Piliers brisés dans la brume.",
+            danger_level=2,
+            turn_number=3,
+            previous_location_name="Les Casernes de la Garnison",
+            nearby_exits=[
+                "Casernes de la Garnison",
+                "Vers les Casernes",
+                "Vers le Marais Profond",
+                "Marais Profond",
+            ],
+        )
+
+        m = db.get_map_state()
+        node_names = [n["name"] for n in m["nodes"]]
+        # Only one barracks node and one deep marsh node
+        self.assertEqual(sum("caserne" in n.lower() for n in node_names), 1)
+        self.assertEqual(sum("marais profond" in n.lower() for n in node_names), 1)
+        self.assertIn("Les Casernes de la Garnison", node_names)
+        self.assertIn("Marais Profond", node_names)
+
+        # Revisiting via article-less variant updates the existing node instead of creating a duplicate
+        revisit = db.record_map_location(
+            name="Casernes de la Garnison",
+            region="Marches Noyées de Fractardom",
+            turn_number=4,
+            previous_location_name="Ruines périphériques de la Garnison",
+        )
+        self.assertEqual(revisit["id"], "les_casernes_de_la_garnison")
+        self.assertEqual(revisit["name"], "Les Casernes de la Garnison")
+        self.assertEqual(revisit["visited_count"], 2)
+
+        # Retroactive deduplication of legacy pre-existing duplicate rows + edge migration
+        with db._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO map_nodes (
+                    id, name, region, description, biome, icon, landmark_id,
+                    world_x, world_y, local_x, local_y, danger_level,
+                    discovered, visited_count, combats_won, first_turn, last_turn
+                ) VALUES
+                ('casernes_de_la_garnison', 'Casernes de la Garnison', 'Marches', '', 'fortress', '🛡️', 'landmark_val_rouille', 34.0, 24.0, 4.0, 0.0, 2, 0, 0, 0, 5, 5),
+                ('vers_les_casernes', 'Vers les Casernes', 'Marches', '', 'fortress', '🛡️', 'landmark_val_rouille', 34.0, 24.0, 5.0, 0.0, 2, 0, 0, 0, 5, 5),
+                ('couloir_de_la_garde_garnison_rouillee', 'Couloir de la Garde, Garnison Rouillée', 'Marches', '', 'dungeon', '🕯️', 'landmark_val_rouille', 34.0, 24.0, 6.0, 0.0, 3, 1, 1, 1, 6, 6),
+                ('couloir_de_la_garde_garnies_rouillee', 'Couloir de la Garde, Garnies Rouillée', 'Marches', '', 'dungeon', '🕯️', 'landmark_val_rouille', 34.0, 24.0, 7.0, 0.0, 3, 1, 1, 0, 7, 7)
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO map_edges (from_id, to_id, label, discovered) VALUES
+                ('casernes_de_la_garnison', 'couloir_de_la_garde_garnies_rouillee', '', 0),
+                ('couloir_de_la_garde_garnies_rouillee', 'couloir_de_la_garde_garnison_rouillee', '', 1)
+                """
+            )
+
+        merged = db.deduplicate_map_nodes()
+        self.assertGreaterEqual(merged, 3)
+        after = db.get_map_state()
+        after_ids = {n["id"] for n in after["nodes"]}
+        self.assertIn("les_casernes_de_la_garnison", after_ids)
+        self.assertNotIn("casernes_de_la_garnison", after_ids)
+        self.assertNotIn("vers_les_casernes", after_ids)
+        self.assertIn("couloir_de_la_garde_garnison_rouillee", after_ids)
+        self.assertNotIn("couloir_de_la_garde_garnies_rouillee", after_ids)
+        # Verify migrated edge now connects canonical barracks and canonical guard corridor
+        edge_pairs = {(e["from_id"], e["to_id"]) for e in after["edges"]}
+        self.assertIn(("couloir_de_la_garde_garnison_rouillee", "les_casernes_de_la_garnison"), edge_pairs)
+
 
 class _DummyServer:
     def __init__(self, saves_dir: Path):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import math
 import re
 import unicodedata
@@ -158,6 +159,403 @@ def slugify_location(name: str) -> str:
     ascii_only = "".join(ch for ch in norm if not unicodedata.combining(ch))
     slug = re.sub(r"[^a-z0-9]+", "_", ascii_only).strip("_")
     return slug[:64] or "lieu_inconnu"
+
+
+_LEADING_TRAVEL_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"retour\s+(?:vers|à|a|au|aux|dans|en)\s+(?:(?:le|la|les)\s+|l['’])?"
+    r"|en\s+direction\s+(?:de\s+la\s+|de\s+l['’]|du\s+|des\s+|de\s+|d['’])"
+    r"|direction\s+(?:de\s+la\s+|de\s+l['’]|du\s+|des\s+|de\s+|d['’]|(?:le|la|les)\s+|l['’])?"
+    r"|acc[eè]s\s+(?:vers|à|a|au|aux)\s+(?:(?:le|la|les)\s+|l['’])?"
+    r"|vers\s+(?:(?:le|la|les)\s+|l['’])?"
+    r"|back\s+to\s+(?:the\s+)?"
+    r"|towards?\s+(?:the\s+)?"
+    r"|to\s+(?:the\s+)?"
+    r")",
+    re.IGNORECASE,
+)
+
+_STATUS_PAREN_WORDS: frozenset[str] = frozenset(
+    {
+        "bloque",
+        "bloquee",
+        "bloques",
+        "ferme",
+        "fermee",
+        "scelle",
+        "scellee",
+        "condamne",
+        "condamnee",
+        "verrouille",
+        "verrouillee",
+        "inexplore",
+        "inexploree",
+        "effondre",
+        "effondree",
+        "detruit",
+        "detruite",
+        "inonde",
+        "inondee",
+        "barricade",
+        "barricadee",
+        "ouvert",
+        "ouverte",
+        "securise",
+        "securisee",
+        "nettoye",
+        "nettoyee",
+        "actuel",
+        "actuelle",
+        "blocked",
+        "locked",
+        "closed",
+        "sealed",
+        "unexplored",
+        "cleared",
+        "open",
+    }
+)
+
+_LOCATION_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "le",
+        "la",
+        "les",
+        "l",
+        "un",
+        "une",
+        "des",
+        "de",
+        "du",
+        "d",
+        "a",
+        "au",
+        "aux",
+        "en",
+        "et",
+        "ou",
+        "sur",
+        "sous",
+        "dans",
+        "par",
+        "pour",
+        "chez",
+        "the",
+        "an",
+        "of",
+        "in",
+        "at",
+        "on",
+        "to",
+        "and",
+    }
+)
+
+_DIRECTIONAL_OR_ORDINAL_WORDS: frozenset[str] = frozenset(
+    {
+        "nord",
+        "sud",
+        "est",
+        "ouest",
+        "north",
+        "south",
+        "east",
+        "west",
+        "haut",
+        "haute",
+        "bas",
+        "basse",
+        "superieur",
+        "superieure",
+        "inferieur",
+        "inferieure",
+        "interieur",
+        "interieure",
+        "exterieur",
+        "exterieure",
+        "gauche",
+        "droite",
+        "droit",
+        "upper",
+        "lower",
+        "inner",
+        "outer",
+        "left",
+        "right",
+        "premier",
+        "premiere",
+        "second",
+        "seconde",
+        "deuxieme",
+        "troisieme",
+        "principal",
+        "principale",
+        "secondaire",
+    }
+)
+
+_GENERIC_PLACE_WORDS: frozenset[str] = frozenset(
+    {
+        "couloir",
+        "salle",
+        "piece",
+        "chambre",
+        "porte",
+        "tour",
+        "muraille",
+        "mur",
+        "ruine",
+        "quartier",
+        "poste",
+        "garde",
+        "entree",
+        "sortie",
+        "passage",
+        "chemin",
+        "sentier",
+        "route",
+        "escalier",
+        "galerie",
+        "cave",
+        "cour",
+        "place",
+        "camp",
+        "zone",
+        "lieu",
+        "niveau",
+        "etage",
+        "aile",
+        "garnison",
+        "fort",
+        "chateau",
+        "ville",
+        "cite",
+        "empire",
+        "royaume",
+        "ancien",
+        "ancienne",
+        "vieux",
+        "vieille",
+        "grand",
+        "grande",
+        "petit",
+        "petite",
+        "profond",
+        "profonde",
+        "abord",
+        "peripherique",
+        "corridor",
+        "hall",
+        "room",
+        "gate",
+        "wall",
+        "tower",
+        "road",
+        "path",
+    }
+)
+
+
+def _strip_accents_lower(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
+def has_travel_prefix(name: str) -> bool:
+    return bool(_LEADING_TRAVEL_PREFIX_RE.match((name or "").strip()))
+
+
+def clean_location_display_name(name: str) -> str:
+    """Strip leading directional/travel phrasing like 'Vers le ...' while keeping clean capitalization."""
+    cleaned = re.sub(r"\s+", " ", (name or "").strip())
+    if not cleaned:
+        return ""
+    stripped = _LEADING_TRAVEL_PREFIX_RE.sub("", cleaned).strip(" ,:-")
+    if len(stripped) >= 3:
+        if stripped[0].islower():
+            stripped = stripped[0].upper() + stripped[1:]
+        return stripped
+    return cleaned
+
+
+def _strip_status_parentheticals(text: str) -> str:
+    """Remove trailing status annotations like '(Bloqué)' while keeping directional tags like '(Nord)'."""
+
+    def _repl(match: re.Match[str]) -> str:
+        inner_tokens = re.findall(r"[a-z0-9]+", _strip_accents_lower(match.group(1)))
+        if not inner_tokens:
+            return ""
+        if any(t in _DIRECTIONAL_OR_ORDINAL_WORDS or any(c.isdigit() for c in t) for t in inner_tokens):
+            return match.group(0)
+        if any(t in _STATUS_PAREN_WORDS for t in inner_tokens):
+            return ""
+        return match.group(0)
+
+    return re.sub(r"\s*\(([^)]*)\)", _repl, text).strip()
+
+
+def _singularize_token(token: str) -> str:
+    if len(token) >= 5 and token.endswith("ux"):
+        return token[:-1]
+    if len(token) >= 4 and token.endswith("s") and not token.endswith(("is", "us", "os", "ss")):
+        return token[:-1]
+    return token
+
+
+def canonical_location_tokens(name: str) -> list[str]:
+    """Produce accent-free, article-free, singularized content tokens for deduplicating map locations."""
+    base = clean_location_display_name(name)
+    base = _strip_status_parentheticals(base)
+    ascii_lower = _strip_accents_lower(base)
+    raw_tokens = re.findall(r"[a-z0-9]+", ascii_lower)
+    tokens = [_singularize_token(t) for t in raw_tokens if t not in _LOCATION_STOPWORDS]
+    return tokens or raw_tokens
+
+
+def _is_minor_token_typo(t1: str, t2: str) -> bool:
+    if t1 == t2:
+        return True
+    if len(t1) < 5 or len(t2) < 5:
+        return False
+    if any(c.isdigit() for c in t1) or any(c.isdigit() for c in t2):
+        return False
+    if t1 in _DIRECTIONAL_OR_ORDINAL_WORDS or t2 in _DIRECTIONAL_OR_ORDINAL_WORDS:
+        return False
+    if t1[:2] != t2[:2]:
+        return False
+    return difflib.SequenceMatcher(None, t1, t2).ratio() >= 0.70
+
+
+def location_names_match(name_a: str, name_b: str) -> str | None:
+    """Compare two location names and return match kind ('exact', 'typo', 'prefix') or None."""
+    if not name_a or not name_b:
+        return None
+    if slugify_location(name_a) == slugify_location(name_b):
+        return "exact"
+
+    toks_a = canonical_location_tokens(name_a)
+    toks_b = canonical_location_tokens(name_b)
+    if not toks_a or not toks_b:
+        return None
+
+    if toks_a == toks_b:
+        return "exact"
+
+    # Typo match: same token count (>= 2), at most 1 differing long non-directional token
+    if len(toks_a) == len(toks_b) and len(toks_a) >= 2:
+        diffs = [(a, b) for a, b in zip(toks_a, toks_b) if a != b]
+        if len(diffs) == 1 and _is_minor_token_typo(diffs[0][0], diffs[0][1]):
+            return "typo"
+
+    # Unambiguous prefix / short-alias match (e.g. 'Vers les Casernes' <-> 'Les Casernes de la Garnison')
+    short, long = (toks_a, toks_b) if len(toks_a) < len(toks_b) else (toks_b, toks_a)
+    if len(short) < len(long) and long[: len(short)] == short:
+        extra = long[len(short) :]
+        has_dir_in_extra = any(
+            t in _DIRECTIONAL_OR_ORDINAL_WORDS or any(c.isdigit() for c in t) for t in extra
+        )
+        if not has_dir_in_extra:
+            is_specific = len(short) >= 2 or (
+                len(short) == 1
+                and short[0] not in _GENERIC_PLACE_WORDS
+                and short[0] not in _DIRECTIONAL_OR_ORDINAL_WORDS
+                and not any(c.isdigit() for c in short[0])
+            )
+            if is_specific:
+                return "prefix"
+
+    return None
+
+
+def _node_rank(node: dict[str, Any]) -> tuple[int, int, int, int]:
+    return (
+        1 if node.get("discovered") else 0,
+        int(node.get("visited_count", 0)),
+        -int(node.get("first_turn", 0)),
+        len(canonical_location_tokens(str(node.get("name", "")))),
+    )
+
+
+def find_matching_map_node(
+    name: str,
+    existing_nodes: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Find an existing map node that represents the same location, avoiding duplicate rooms."""
+    if not name or not existing_nodes:
+        return None
+
+    exact_matches: list[dict[str, Any]] = []
+    typo_matches: list[dict[str, Any]] = []
+    prefix_matches: list[dict[str, Any]] = []
+
+    for node in existing_nodes:
+        node_name = str(node.get("name", ""))
+        kind = location_names_match(name, node_name)
+        if kind == "exact":
+            exact_matches.append(node)
+        elif kind == "typo":
+            typo_matches.append(node)
+        elif kind == "prefix":
+            prefix_matches.append(node)
+
+    if exact_matches:
+        return max(exact_matches, key=_node_rank)
+    if typo_matches:
+        return max(typo_matches, key=_node_rank)
+    if len(prefix_matches) == 1:
+        return prefix_matches[0]
+    if len(prefix_matches) > 1:
+        # Allow if all prefix matches are already canonical equivalents of each other
+        first_toks = canonical_location_tokens(str(prefix_matches[0].get("name", "")))
+        if all(canonical_location_tokens(str(n.get("name", ""))) == first_toks for n in prefix_matches[1:]):
+            return max(prefix_matches, key=_node_rank)
+    return None
+
+
+def choose_preferred_location_name(
+    existing_name: str,
+    new_name: str,
+    *,
+    existing_discovered: bool,
+    new_discovered: bool,
+) -> str:
+    """Choose the cleanest display name when merging or revisiting a canonical map location."""
+    ex_clean = clean_location_display_name(existing_name) or existing_name.strip()
+    new_clean = clean_location_display_name(new_name) or new_name.strip()
+    if not ex_clean:
+        return new_clean
+    if not new_clean:
+        return ex_clean
+
+    # Never let an unexplored rumor overwrite an already visited room's established name
+    if existing_discovered and not new_discovered:
+        return ex_clean
+
+    ex_has_status = _strip_status_parentheticals(ex_clean) != ex_clean
+    new_has_status = _strip_status_parentheticals(new_clean) != new_clean
+
+    # Upgrading a rumored node upon visiting it: drop status tags and travel prefixes, prefer descriptive name
+    if new_discovered and not existing_discovered:
+        if ex_has_status and not new_has_status:
+            return new_clean
+        if has_travel_prefix(existing_name) and not has_travel_prefix(new_name):
+            return new_clean
+        if len(canonical_location_tokens(new_clean)) >= len(canonical_location_tokens(ex_clean)):
+            return new_clean
+        return ex_clean
+
+    # Both same discovery state: prefer no travel prefix, no status parenthetical, more descriptive tokens
+    def _quality(raw: str, clean: str) -> tuple[int, int, int, int]:
+        return (
+            0 if has_travel_prefix(raw) else 1,
+            0 if _strip_status_parentheticals(clean) != clean else 1,
+            len(canonical_location_tokens(clean)),
+            len(clean),
+        )
+
+    if _quality(new_name, new_clean) > _quality(existing_name, ex_clean):
+        return new_clean
+    return ex_clean
 
 
 def infer_biome_and_icon(name: str, region: str = "", description: str = "") -> tuple[str, str]:

@@ -874,31 +874,46 @@ class GameDatabase:
     ) -> dict[str, Any]:
         """Record a visited location on both the Kingdom world map and the local dungeon graph."""
         from .cartographer import (
+            choose_preferred_location_name,
+            clean_location_display_name,
             compute_local_coords,
             compute_world_coords,
+            find_matching_map_node,
             infer_biome_and_icon,
             slugify_location,
         )
 
-        clean_name = (name or "").strip()
-        if not clean_name:
+        raw_name = (name or "").strip()
+        if not raw_name:
             return {}
+        clean_name = clean_location_display_name(raw_name) or raw_name
 
-        node_id = slugify_location(clean_name)
         existing_nodes = self._get_raw_map_nodes()
-        by_id = {n["id"]: n for n in existing_nodes}
-        prev_id = slugify_location(previous_location_name) if previous_location_name else ""
-        parent_node = by_id.get(prev_id) if prev_id and prev_id != node_id else None
+        matched_node = find_matching_map_node(clean_name, existing_nodes)
+        node_id = matched_node["id"] if matched_node else slugify_location(clean_name)
+
+        prev_match = (
+            find_matching_map_node(previous_location_name, existing_nodes)
+            if previous_location_name
+            else None
+        )
+        prev_id = prev_match["id"] if prev_match else (slugify_location(previous_location_name) if previous_location_name else "")
+        parent_node = prev_match if (prev_match and prev_match["id"] != node_id) else None
         if parent_node is None and existing_nodes:
             # Fallback to most recently visited node as parent
             visited = [n for n in existing_nodes if n["discovered"] and n["id"] != node_id]
             if visited:
                 parent_node = max(visited, key=lambda n: (n["last_turn"], n["visited_count"]))
 
-        biome, icon = infer_biome_and_icon(clean_name, region, description)
-
-        if node_id in by_id:
-            node = by_id[node_id]
+        if matched_node is not None:
+            node = matched_node
+            final_name = choose_preferred_location_name(
+                node["name"],
+                clean_name,
+                existing_discovered=bool(node["discovered"]),
+                new_discovered=True,
+            )
+            biome, icon = infer_biome_and_icon(final_name, region or node.get("region", ""), description or node.get("description", ""))
             new_visits = int(node["visited_count"]) + (1 if not node["discovered"] or prev_id != node_id else 0)
             with self._connect() as conn:
                 conn.execute(
@@ -911,7 +926,7 @@ class GameDatabase:
                     WHERE id = ?
                     """,
                     (
-                        clean_name,
+                        final_name,
                         region,
                         description,
                         biome,
@@ -923,6 +938,7 @@ class GameDatabase:
                     ),
                 )
         else:
+            biome, icon = infer_biome_and_icon(clean_name, region, description)
             wx, wy, lm_id = compute_world_coords(clean_name, region, description, existing_nodes)
             lx, ly = compute_local_coords(parent_node, existing_nodes, direction_hint=direction_hint)
             with self._connect() as conn:
@@ -964,14 +980,23 @@ class GameDatabase:
                 # Split comma-joined strings gracefully if an LLM lumped exits together
                 parts = [p.strip() for p in str(raw_exit).split(",") if p.strip()]
                 for exit_name in parts[:3]:
-                    if len(exit_name) < 3:
+                    clean_exit = clean_location_display_name(exit_name)
+                    if len(clean_exit) < 3:
                         continue
-                    exit_id = slugify_location(exit_name)
+                    exit_match = find_matching_map_node(clean_exit, cur_nodes)
+                    if exit_match is not None:
+                        exit_id = exit_match["id"]
+                        if exit_id == node_id:
+                            continue
+                        self._upsert_map_edge(node_id, exit_id, discovered=bool(exit_match.get("discovered")))
+                        continue
+
+                    exit_id = slugify_location(clean_exit)
                     if exit_id == node_id:
                         continue
                     if exit_id not in cur_by_id:
-                        eb, ei = infer_biome_and_icon(exit_name, region, "")
-                        ewx, ewy, elm_id = compute_world_coords(exit_name, region, "", cur_nodes)
+                        eb, ei = infer_biome_and_icon(clean_exit, region, "")
+                        ewx, ewy, elm_id = compute_world_coords(clean_exit, region, "", cur_nodes)
                         elx, ely = compute_local_coords(cur_node, cur_nodes)
                         with self._connect() as conn:
                             conn.execute(
@@ -984,7 +1009,7 @@ class GameDatabase:
                                 """,
                                 (
                                     exit_id,
-                                    exit_name[:70],
+                                    clean_exit[:70],
                                     region,
                                     eb,
                                     ei,
@@ -1000,11 +1025,14 @@ class GameDatabase:
                             )
                         new_exit_dict = {
                             "id": exit_id,
+                            "name": clean_exit[:70],
                             "world_x": ewx,
                             "world_y": ewy,
                             "local_x": elx,
                             "local_y": ely,
                             "discovered": False,
+                            "visited_count": 0,
+                            "first_turn": int(turn_number),
                         }
                         cur_nodes.append(new_exit_dict)
                         cur_by_id[exit_id] = new_exit_dict
@@ -1013,12 +1041,159 @@ class GameDatabase:
         updated = {n["id"]: n for n in self._get_raw_map_nodes()}.get(node_id, {})
         return updated
 
+    def deduplicate_map_nodes(self) -> int:
+        """Merge duplicate map nodes (e.g. 'Casernes de la Garnison' and 'Les Casernes de la Garnison') in place."""
+        from .cartographer import (
+            canonical_location_tokens,
+            choose_preferred_location_name,
+            clean_location_display_name,
+            has_travel_prefix,
+            infer_biome_and_icon,
+            location_names_match,
+        )
+
+        merged_count = 0
+
+        def _rank(node: dict[str, Any]) -> tuple[int, int, int, int, int]:
+            return (
+                1 if node.get("discovered") else 0,
+                int(node.get("visited_count", 0)),
+                -int(node.get("first_turn", 0)),
+                0 if has_travel_prefix(str(node.get("name", ""))) else 1,
+                len(canonical_location_tokens(str(node.get("name", "")))),
+            )
+
+        def _merge_pair(keep: dict[str, Any], dup: dict[str, Any]) -> None:
+            keep_id = keep["id"]
+            dup_id = dup["id"]
+            keep_disc = bool(keep["discovered"])
+            dup_disc = bool(dup["discovered"])
+            merged_disc = keep_disc or dup_disc
+            merged_name = choose_preferred_location_name(
+                str(keep["name"]),
+                str(dup["name"]),
+                existing_discovered=keep_disc,
+                new_discovered=dup_disc,
+            )
+            merged_region = keep.get("region") or dup.get("region") or ""
+            merged_desc = keep.get("description") or dup.get("description") or ""
+            biome, icon = infer_biome_and_icon(merged_name, merged_region, merged_desc)
+            merged_visits = int(keep.get("visited_count", 0)) + int(dup.get("visited_count", 0))
+            if merged_disc and merged_visits < 1:
+                merged_visits = 1
+            merged_combats = int(keep.get("combats_won", 0)) + int(dup.get("combats_won", 0))
+            merged_first = min(int(keep.get("first_turn", 0)), int(dup.get("first_turn", 0)))
+            merged_last = max(int(keep.get("last_turn", 0)), int(dup.get("last_turn", 0)))
+            merged_danger = (
+                int(keep.get("danger_level", 1))
+                if keep_disc and not dup_disc
+                else max(int(keep.get("danger_level", 1)), int(dup.get("danger_level", 1)))
+            )
+
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE map_nodes
+                    SET name = ?, region = ?, description = ?, biome = ?, icon = ?,
+                        danger_level = ?, discovered = ?, visited_count = ?,
+                        combats_won = ?, first_turn = ?, last_turn = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        merged_name,
+                        merged_region,
+                        merged_desc,
+                        biome,
+                        icon,
+                        max(1, min(5, merged_danger)),
+                        1 if merged_disc else 0,
+                        merged_visits,
+                        merged_combats,
+                        merged_first,
+                        merged_last,
+                        keep_id,
+                    ),
+                )
+
+                # Migrate all edges pointing to dup_id over to keep_id
+                dup_edges = conn.execute(
+                    "SELECT from_id, to_id, label, discovered FROM map_edges WHERE from_id = ? OR to_id = ?",
+                    (dup_id, dup_id),
+                ).fetchall()
+                for e in dup_edges:
+                    other_id = e["to_id"] if e["from_id"] == dup_id else e["from_id"]
+                    if not other_id or other_id == keep_id or other_id == dup_id:
+                        continue
+                    a, b = (keep_id, other_id) if keep_id < other_id else (other_id, keep_id)
+                    other_row = conn.execute(
+                        "SELECT discovered FROM map_nodes WHERE id = ?", (other_id,)
+                    ).fetchone()
+                    other_disc = bool(other_row["discovered"]) if other_row else False
+                    edge_disc = 1 if (e["discovered"] or (merged_disc and other_disc)) else 0
+                    existing_edge = conn.execute(
+                        "SELECT discovered FROM map_edges WHERE from_id = ? AND to_id = ?",
+                        (a, b),
+                    ).fetchone()
+                    if existing_edge:
+                        new_disc = 1 if (existing_edge["discovered"] or edge_disc) else 0
+                        conn.execute(
+                            "UPDATE map_edges SET discovered = ? WHERE from_id = ? AND to_id = ?",
+                            (new_disc, a, b),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO map_edges (from_id, to_id, label, discovered) VALUES (?, ?, ?, ?)",
+                            (a, b, e["label"] or "", edge_disc),
+                        )
+
+                conn.execute("DELETE FROM map_nodes WHERE id = ?", (dup_id,))
+
+        # Pass 1: exact and typo duplicates; Pass 2: unambiguous prefix/short-alias duplicates
+        for allowed_kinds in (("exact", "typo"), ("prefix",)):
+            while True:
+                nodes = sorted(self._get_raw_map_nodes(), key=_rank, reverse=True)
+                pair_to_merge: tuple[dict[str, Any], dict[str, Any]] | None = None
+                for idx, candidate in enumerate(nodes):
+                    if allowed_kinds == ("prefix",):
+                        # Only merge via prefix if candidate matches a SINGLE higher-ranked node unambiguously
+                        matches = [
+                            other
+                            for other in nodes[:idx]
+                            if location_names_match(str(candidate["name"]), str(other["name"])) == "prefix"
+                        ]
+                        if len(matches) == 1:
+                            pair_to_merge = (matches[0], candidate)
+                            break
+                    else:
+                        for other in nodes[:idx]:
+                            if location_names_match(str(candidate["name"]), str(other["name"])) in allowed_kinds:
+                                pair_to_merge = (other, candidate)
+                                break
+                        if pair_to_merge is not None:
+                            break
+                if pair_to_merge is None:
+                    break
+                _merge_pair(pair_to_merge[0], pair_to_merge[1])
+                merged_count += 1
+
+        # Clean any remaining leading travel prefixes (e.g. 'Vers le Marais Profond' -> 'Marais Profond')
+        for node in self._get_raw_map_nodes():
+            raw_name = str(node.get("name", ""))
+            if has_travel_prefix(raw_name):
+                cleaned = clean_location_display_name(raw_name)
+                if cleaned and cleaned != raw_name:
+                    with self._connect() as conn:
+                        conn.execute("UPDATE map_nodes SET name = ? WHERE id = ?", (cleaned, node["id"]))
+
+        return merged_count
+
     def record_map_combat_victory(self, location_name: str) -> None:
-        from .cartographer import slugify_location
+        from .cartographer import find_matching_map_node, slugify_location
 
         if not location_name:
             return
-        node_id = slugify_location(location_name)
+        matched = find_matching_map_node(location_name, self._get_raw_map_nodes())
+        node_id = matched["id"] if matched else slugify_location(location_name)
         with self._connect() as conn:
             conn.execute(
                 "UPDATE map_nodes SET combats_won = combats_won + 1 WHERE id = ?",
@@ -1086,13 +1261,16 @@ class GameDatabase:
         )
 
     def get_map_state(self) -> dict[str, Any]:
-        from .cartographer import KINGDOM_LANDMARKS, slugify_location
+        from .cartographer import KINGDOM_LANDMARKS, find_matching_map_node, slugify_location
 
         self.ensure_map_seeded()
+        self.deduplicate_map_nodes()
         env = self.get_environment()
-        current_id = slugify_location(env.get("location_name", "")) if env else ""
         nodes = self._get_raw_map_nodes()
         edges = self._get_raw_map_edges()
+        cur_name = env.get("location_name", "") if env else ""
+        cur_match = find_matching_map_node(cur_name, nodes) if cur_name else None
+        current_id = cur_match["id"] if cur_match else (slugify_location(cur_name) if cur_name else "")
 
         discovered_landmarks = {n["landmark_id"] for n in nodes if n["discovered"] and n.get("landmark_id")}
         landmarks = []

@@ -208,6 +208,7 @@ def _format_state_for_prompt(db: GameDatabase) -> str:
 
     map_state = state.get("map") or {}
     visited_places = [n["name"] for n in map_state.get("nodes", []) if n.get("discovered")]
+    rumored_places = [n["name"] for n in map_state.get("nodes", []) if not n.get("discovered")]
 
     lines = [
         "=== ENVIRONNEMENT ===",
@@ -215,7 +216,8 @@ def _format_state_for_prompt(db: GameDatabase) -> str:
         f"Lieu : {env.get('location_name')} — {env.get('location_description')}",
         f"Météo : {env.get('weather')} | Moment : {env.get('time_of_day')} (Jour {env.get('day_number')}) | Niveau de danger : {env.get('danger_level')} (entier de 1 à 5)",
         f"Issues proches : {', '.join(env.get('nearby_exits', []))}",
-        f"Lieux déjà cartographiés : {', '.join(visited_places[:12]) or env.get('location_name')}",
+        f"Lieux déjà cartographiés : {', '.join(visited_places[:30]) or env.get('location_name')}",
+        f"Passages repérés (inexplorés) : {', '.join(rumored_places[:12]) or 'aucun'}",
         f"Quêtes actives : {' ; '.join(env.get('active_quests', []))}",
         "",
         "=== JOUEUR ===",
@@ -295,8 +297,9 @@ RÈGLES ABSOLUES :
 1. {lang_rule}
 2. Tu gères l'exploration, l'ambiance, les PNJ, les compagnons et l'évolution du monde.
 3. RESPECT STRICT DE L'ÉTAT SQLITE : Vérifie toujours la section « STATUT DU COMBAT & ENNEMIS RÉCENTS ». Si aucun combat n'est en cours et que des ennemis sont marqués « MORT / VAINCU », ils sont DÉFINITIVEMENT morts : ne les décris JAMAIS comme encore vivants, tapis ou prêts à attaquer, et ne propose JAMAIS d'attaquer un ennemi déjà vaincu !
-4. TU NE RÉSOUS JAMAIS DE COMBAT TOI-MÊME : si une nouvelle bataille éclate (nouvelle embuscade, attaque du joueur, nouveau monstre agressif), renseigne le champ "start_combat" avec une liste de 1 à 3 clés d'ennemis parmi [{bestiary_keys}]. Le moteur de règles fixes prendra immédiatement le relais pour les lancers de dés et les PV !
-5. Réponds UNIQUEMENT par un objet JSON valide respectant strictement ce format :
+4. COHÉRENCE DE LA CARTE (ZÉRO DOUBLON) : Si le joueur revient dans un lieu déjà visité ou qu'une issue mène vers un lieu déjà connu, réutilise EXACTEMENT son nom tel qu'il apparaît dans « Lieux déjà cartographiés » ou « Passages repérés » (sans variante d'article ni préfixe « Vers ... »). Dans "nearby_exits", donne uniquement des noms propres de lieux sans préfixe « Vers ... » ni doublon.
+5. TU NE RÉSOUS JAMAIS DE COMBAT TOI-MÊME : si une nouvelle bataille éclate (nouvelle embuscade, attaque du joueur, nouveau monstre agressif), renseigne le champ "start_combat" avec une liste de 1 à 3 clés d'ennemis parmi [{bestiary_keys}]. Le moteur de règles fixes prendra immédiatement le relais pour les lancers de dés et les PV !
+6. Réponds UNIQUEMENT par un objet JSON valide respectant strictement ce format :
 {{
   "narration": "Description vivante de la scène et conséquence de l'action (2 à 4 paragraphes courts).",
   "companion_speech": [
@@ -627,7 +630,7 @@ def _apply_exploration_effects(
             updated_env = db.update_environment(clean_env)
             mechanical_notes.append({"type": "environment", "updates": clean_env})
             if updated_env.get("location_name"):
-                db.record_map_location(
+                recorded_node = db.record_map_location(
                     name=updated_env["location_name"],
                     region=updated_env.get("region", ""),
                     description=updated_env.get("location_description", ""),
@@ -637,6 +640,35 @@ def _apply_exploration_effects(
                     direction_hint=direction_hint,
                     nearby_exits=updated_env.get("nearby_exits", []),
                 )
+                # Keep environment location_name aligned with canonical deduplicated map name
+                # and drop duplicate/self-referencing entries inside nearby_exits.
+                sync_updates: dict[str, Any] = {}
+                canon_name = recorded_node.get("name") if isinstance(recorded_node, dict) else ""
+                if canon_name and canon_name != updated_env["location_name"]:
+                    sync_updates["location_name"] = canon_name
+                if "nearby_exits" in clean_env and updated_env.get("nearby_exits"):
+                    from .cartographer import clean_location_display_name, find_matching_map_node
+
+                    map_nodes = db._get_raw_map_nodes()
+                    deduped_exits: list[str] = []
+                    seen_ids: set[str] = {recorded_node["id"]} if isinstance(recorded_node, dict) and recorded_node.get("id") else set()
+                    for raw_exit in updated_env["nearby_exits"]:
+                        raw_str = str(raw_exit).strip()
+                        cleaned_exit = clean_location_display_name(raw_str)
+                        if not cleaned_exit:
+                            continue
+                        matched = find_matching_map_node(cleaned_exit, map_nodes)
+                        key = matched["id"] if matched else cleaned_exit.lower()
+                        if key in seen_ids:
+                            continue
+                        seen_ids.add(key)
+                        # Prefer canonical name for already-discovered rooms; keep cleaned phrasing for rumors
+                        label = matched["name"] if (matched and matched.get("discovered")) else cleaned_exit
+                        deduped_exits.append(label)
+                    if deduped_exits and deduped_exits != updated_env["nearby_exits"]:
+                        sync_updates["nearby_exits"] = deduped_exits
+                if sync_updates:
+                    db.update_environment(sync_updates)
 
     # 2. State changes
     sc = gm_data.get("state_changes")
