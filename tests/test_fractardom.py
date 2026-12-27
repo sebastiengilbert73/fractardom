@@ -130,6 +130,22 @@ class TestFractardomCore(unittest.TestCase):
         ):
             self.assertEqual(list_ollama_models("http://localhost:11434"), ["gemma4:26b"])
 
+        from fractardom.llm import list_openrouter_free_models
+
+        fake_openrouter = {
+            "data": [
+                {"id": "openai/gpt-4o", "pricing": {"prompt": "0.000005", "completion": "0.000015"}},
+                {"id": "google/gemma-3-27b-it:free", "pricing": {"prompt": "0", "completion": "0"}},
+                {"id": "openrouter/free", "pricing": {"prompt": "0", "completion": "0"}},
+                {"id": "qwen/qwen3-free-model", "pricing": {"prompt": "0", "completion": "0"}},
+            ]
+        }
+        with patch("fractardom.llm._http_json", return_value=fake_openrouter):
+            self.assertEqual(
+                list_openrouter_free_models(),
+                ["openrouter/free", "google/gemma-3-27b-it:free", "qwen/qwen3-free-model"],
+            )
+
     def test_fixed_combat_rules_and_llm_narration_separation(self) -> None:
         db, _ = create_campaign(
             title="Bataille Fixe",

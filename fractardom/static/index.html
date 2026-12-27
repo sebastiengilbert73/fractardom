@@ -251,9 +251,11 @@
               <span>Fournisseur</span>
               <select id="ng-provider">
                 <option value="ollama">Ollama (Local)</option>
+                <option value="gemini">Google Gemini (Clé gratuite)</option>
+                <option value="groq">Groq (Clé gratuite)</option>
+                <option value="openrouter">OpenRouter (Modèles gratuits)</option>
                 <option value="openai">OpenAI / Compatible</option>
                 <option value="anthropic">Anthropic (Claude)</option>
-                <option value="gemini">Google Gemini</option>
                 <option value="offline">Hors-ligne (Chroniqueur local)</option>
               </select>
             </label>
@@ -275,6 +277,7 @@
             <div class="field field-end">
               <div class="btn-group">
                 <button type="button" class="btn btn-xs btn-ghost" id="btn-ng-fetch-ollama">🔄 Modèles Ollama</button>
+                <a class="btn btn-xs btn-gold hidden" id="btn-ng-get-api-key" href="#" target="_blank" rel="noopener noreferrer">🔑 Obtenir une clé d'API</a>
                 <button type="button" class="btn btn-xs btn-secondary" id="btn-ng-test-llm">🔌 Tester</button>
               </div>
               <small id="ng-llm-status" class="muted"></small>
@@ -317,9 +320,11 @@
           <span>Fournisseur</span>
           <select id="set-provider">
             <option value="ollama">Ollama (Local)</option>
-            <option value="openai">OpenAI / Compatible (OpenRouter, Groq, Mistral, LM Studio...)</option>
+            <option value="gemini">Google Gemini (Clé gratuite)</option>
+            <option value="groq">Groq (Clé gratuite)</option>
+            <option value="openrouter">OpenRouter (Modèles gratuits)</option>
+            <option value="openai">OpenAI / Compatible (Mistral, LM Studio...)</option>
             <option value="anthropic">Anthropic (Claude)</option>
-            <option value="gemini">Google Gemini</option>
             <option value="offline">Hors-ligne (Chroniqueur de secours)</option>
           </select>
         </label>
@@ -345,6 +350,7 @@
         </label>
         <div class="btn-group">
           <button type="button" class="btn btn-xs btn-ghost" id="btn-set-fetch-ollama">🔄 Détecter modèles Ollama</button>
+          <a class="btn btn-xs btn-gold hidden" id="btn-set-get-api-key" href="#" target="_blank" rel="noopener noreferrer">🔑 Obtenir une clé d'API</a>
           <button type="button" class="btn btn-xs btn-secondary" id="btn-set-test-llm">🔌 Tester la connexion</button>
         </div>
         <p id="set-llm-status" class="muted"></p>

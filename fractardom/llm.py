@@ -27,6 +27,8 @@ class LLMConfig:
             return self.api_key.strip()
         env_map = {
             "openai": ("OPENAI_API_KEY", "FRACTARDOM_API_KEY"),
+            "groq": ("GROQ_API_KEY", "FRACTARDOM_API_KEY"),
+            "openrouter": ("OPENROUTER_API_KEY", "FRACTARDOM_API_KEY"),
             "anthropic": ("ANTHROPIC_API_KEY", "FRACTARDOM_API_KEY"),
             "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "FRACTARDOM_API_KEY"),
         }
@@ -42,6 +44,8 @@ class LLMConfig:
         defaults = {
             "ollama": "http://localhost:11434",
             "openai": "https://api.openai.com/v1",
+            "groq": "https://api.groq.com/openai/v1",
+            "openrouter": "https://openrouter.ai/api/v1",
             "anthropic": "https://api.anthropic.com/v1",
             "gemini": "https://generativelanguage.googleapis.com/v1beta",
             "offline": "",
@@ -73,19 +77,20 @@ def _http_json(
         headers=req_headers,
         method=method or ("POST" if payload is not None else "GET"),
     )
+    safe_url = url.split("?", 1)[0]
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:500]
-        raise LLMError(f"Erreur HTTP {exc.code} ({url}) : {body}") from exc
+        raise LLMError(f"Erreur HTTP {exc.code} ({safe_url}) : {body}") from exc
     except urllib.error.URLError as exc:
-        raise LLMError(f"Impossible de joindre {url} : {exc.reason}") from exc
+        raise LLMError(f"Impossible de joindre {safe_url} : {exc.reason}") from exc
     except TimeoutError as exc:
-        raise LLMError(f"Délai d'attente dépassé pour {url}.") from exc
+        raise LLMError(f"Délai d'attente dépassé pour {safe_url}.") from exc
     except json.JSONDecodeError as exc:
-        raise LLMError(f"Réponse JSON invalide reçue de {url}.") from exc
+        raise LLMError(f"Réponse JSON invalide reçue de {safe_url}.") from exc
 
 
 def _try_loads_dict(candidate: str) -> dict[str, Any] | None:
@@ -179,6 +184,63 @@ def list_ollama_models(base_url: str = "http://localhost:11434") -> list[str]:
     return []
 
 
+def list_openrouter_free_models(base_url: str = "https://openrouter.ai/api/v1") -> list[str]:
+    """Fetch currently available free models from OpenRouter, always placing 'openrouter/free' first."""
+    url = f"{base_url.rstrip('/')}/models"
+    data = _http_json(url, timeout=10, method="GET")
+    items = data.get("data") or []
+    free_ids: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid == "openrouter/free":
+            continue
+        pricing = item.get("pricing") or {}
+        is_zero_price = (
+            isinstance(pricing, dict)
+            and str(pricing.get("prompt", "")).strip() in ("0", "0.0")
+            and str(pricing.get("completion", "")).strip() in ("0", "0.0")
+        )
+        if mid.endswith(":free") or is_zero_price:
+            free_ids.append(mid)
+    free_ids.sort()
+    return ["openrouter/free"] + free_ids
+
+
+def list_gemini_models(
+    api_key: str,
+    base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+) -> list[str]:
+    """Fetch available Gemini generateContent models for the given API key."""
+    if not api_key:
+        return []
+    url = f"{base_url.rstrip('/')}/models"
+    data = _http_json(url, headers={"x-goog-api-key": api_key}, timeout=10, method="GET")
+    models: list[str] = []
+    for item in data.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        methods = item.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        raw_name = str(item.get("name") or "").strip()
+        short = raw_name.removeprefix("models/")
+        if not short.startswith("gemini"):
+            continue
+        if any(skip in short for skip in ("embedding", "imagen", "tts", "audio", "robotics", "computer-use")):
+            continue
+        if short not in models:
+            models.append(short)
+    models.sort(reverse=True)
+    # Put recommended lightweight flash models first if present
+    for preferred in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
+        if preferred in models:
+            models.remove(preferred)
+            models.insert(0, preferred)
+    return models
+
+
 def chat_completion(
     config: LLMConfig,
     system_prompt: str,
@@ -215,11 +277,18 @@ def chat_completion(
             raise LLMError("Réponse vide reçue d'Ollama.")
         return str(content)
 
-    if provider == "openai":
+    if provider in ("openai", "groq", "openrouter"):
         api_key = config.resolved_api_key()
+        if not api_key and provider in ("groq", "openrouter"):
+            env_hint = "GROQ_API_KEY" if provider == "groq" else "OPENROUTER_API_KEY"
+            label = "Groq" if provider == "groq" else "OpenRouter"
+            raise LLMError(f"Clé API {label} manquante (champ Clé API ou variable {env_hint}).")
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        if provider == "openrouter":
+            headers["HTTP-Referer"] = "http://localhost:8000"
+            headers["X-Title"] = "Fractardom"
         url = f"{base_url}/chat/completions"
         payload = {
             "model": model,
@@ -229,7 +298,7 @@ def chat_completion(
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if expect_json:
+        if expect_json and provider != "openrouter":
             payload["response_format"] = {"type": "json_object"}
         data = _http_json(url, payload=payload, headers=headers, timeout=config.timeout)
         choices = data.get("choices") or []
@@ -268,7 +337,9 @@ def chat_completion(
         api_key = config.resolved_api_key()
         if not api_key:
             raise LLMError("Clé API Gemini manquante (champ API Key ou variable GEMINI_API_KEY).")
-        url = f"{base_url}/models/{model}:generateContent?key={api_key}"
+        clean_model = model.removeprefix("models/")
+        url = f"{base_url}/models/{clean_model}:generateContent"
+        headers = {"x-goog-api-key": api_key}
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -277,7 +348,7 @@ def chat_completion(
                 **({"responseMimeType": "application/json"} if expect_json else {}),
             },
         }
-        data = _http_json(url, payload=payload, timeout=config.timeout)
+        data = _http_json(url, payload=payload, headers=headers, timeout=config.timeout)
         candidates = data.get("candidates") or []
         if not candidates:
             raise LLMError("Réponse vide de Gemini.")
@@ -315,6 +386,15 @@ def test_llm_connection(config: LLMConfig) -> dict[str, Any]:
         except LLMError as exc:
             return {"ok": False, "provider": "ollama", "message": str(exc), "models": []}
 
+    gemini_models: list[str] = []
+    if provider == "gemini":
+        api_key = config.resolved_api_key()
+        if api_key:
+            try:
+                gemini_models = list_gemini_models(api_key, config.resolved_base_url())
+            except LLMError:
+                gemini_models = []
+
     try:
         reply = chat_completion(
             config,
@@ -322,10 +402,16 @@ def test_llm_connection(config: LLMConfig) -> dict[str, Any]:
             user_prompt="Test de connexion Fractardom.",
             expect_json=False,
         )
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "provider": provider,
             "message": f"Connexion réussie ({config.model}) : {reply.strip()[:80]}",
         }
+        if gemini_models:
+            res["models"] = gemini_models
+        return res
     except LLMError as exc:
-        return {"ok": False, "provider": provider, "message": str(exc)}
+        err_res: dict[str, Any] = {"ok": False, "provider": provider, "message": str(exc)}
+        if gemini_models:
+            err_res["models"] = gemini_models
+        return err_res

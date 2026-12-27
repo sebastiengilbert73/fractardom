@@ -23,7 +23,13 @@ from .engine import (
     process_rest,
     trigger_encounter,
 )
-from .llm import LLMConfig, LLMError, list_ollama_models, test_llm_connection
+from .llm import (
+    LLMConfig,
+    LLMError,
+    list_ollama_models,
+    list_openrouter_free_models,
+    test_llm_connection,
+)
 from .world import (
     BESTIARY,
     FRACTARDOM_INTRO_EN,
@@ -184,6 +190,15 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"ok": True, "models": models})
                 except LLMError as exc:
                     self._send_json(HTTPStatus.OK, {"ok": False, "models": [], "error": str(exc)})
+                return
+
+            if path == "/api/llm/openrouter-models":
+                base_url = (qs.get("base_url") or ["https://openrouter.ai/api/v1"])[0]
+                try:
+                    models = list_openrouter_free_models(base_url)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "models": models})
+                except LLMError as exc:
+                    self._send_json(HTTPStatus.OK, {"ok": False, "models": ["openrouter/free"], "error": str(exc)})
                 return
 
             parts = [p for p in path.split("/") if p]
