@@ -19,7 +19,17 @@ from fractardom.engine import (
     process_rest,
     trigger_encounter,
 )
-from fractardom.llm import LLMConfig, LLMError, _parse_ollama_list_output, extract_json_object, list_ollama_models
+from fractardom.llm import (
+    LLMConfig,
+    LLMError,
+    _parse_ollama_list_output,
+    extract_json_object,
+    list_anthropic_models,
+    list_gemini_models,
+    list_ollama_models,
+    list_openai_compatible_models,
+    list_provider_models,
+)
 from fractardom.rules import DEFENDING_STATUS, get_effective_ac, roll_d20, roll_dice
 from fractardom.server import FractardomRequestHandler
 
@@ -145,6 +155,93 @@ class TestFractardomCore(unittest.TestCase):
                 list_openrouter_free_models(),
                 ["openrouter/free", "google/gemma-3-27b-it:free", "qwen/qwen3-free-model"],
             )
+
+    def test_dynamic_external_provider_model_discovery(self) -> None:
+        # 1. Groq (OpenAI-compatible) filters inactive and non-chat models, keeps live models dynamically
+        fake_groq = {
+            "data": [
+                {"id": "llama-3.3-70b-versatile", "active": True},
+                {"id": "brand-new-groq-model-2026", "active": True},
+                {"id": "deprecated-model", "active": False},
+                {"id": "whisper-large-v3", "active": True},
+                {"id": "playai-tts", "active": True},
+                {"id": "meta-llama/llama-guard-4-12b", "active": True},
+            ]
+        }
+        with patch("fractardom.llm._http_json", return_value=fake_groq) as mock_http:
+            groq_models = list_openai_compatible_models(
+                "https://api.groq.com/openai/v1", api_key="gsk_test", provider="groq"
+            )
+            self.assertEqual(groq_models, ["brand-new-groq-model-2026", "llama-3.3-70b-versatile"])
+            _, kwargs = mock_http.call_args
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer gsk_test")
+
+        # 2. OpenAI filters embeddings/audio/image/moderation, falls back to unfiltered for custom servers
+        fake_openai = {
+            "data": [
+                {"id": "gpt-5-mini"},
+                {"id": "o4-mini"},
+                {"id": "text-embedding-3-large"},
+                {"id": "whisper-1"},
+                {"id": "dall-e-3"},
+                {"id": "omni-moderation-latest"},
+                {"id": "gpt-4o-realtime-preview"},
+            ]
+        }
+        with patch("fractardom.llm._http_json", return_value=fake_openai):
+            self.assertEqual(
+                list_openai_compatible_models("https://api.openai.com/v1", api_key="sk-test"),
+                ["gpt-5-mini", "o4-mini"],
+            )
+
+        # 3. Anthropic paginates and preserves provider ordering
+        anth_pages = [
+            {"data": [{"id": "claude-sonnet-4-6"}, {"id": "claude-haiku-4-5"}], "has_more": True, "last_id": "claude-haiku-4-5"},
+            {"data": [{"id": "claude-opus-4-6"}], "has_more": False},
+        ]
+        with patch("fractardom.llm._http_json", side_effect=anth_pages) as mock_anth:
+            anth_models = list_anthropic_models("sk-ant-test")
+            self.assertEqual(anth_models, ["claude-sonnet-4-6", "claude-haiku-4-5", "claude-opus-4-6"])
+            self.assertEqual(mock_anth.call_count, 2)
+
+        # 4. Gemini paginates, filters generateContent + non-chat families, no hardcoded model IDs
+        gem_pages = [
+            {
+                "models": [
+                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
+                    {"name": "models/gemini-2.5-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+                ],
+                "nextPageToken": "tok2",
+            },
+            {
+                "models": [
+                    {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemma-3-27b-it", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            },
+        ]
+        with patch("fractardom.llm._http_json", side_effect=gem_pages) as mock_gem:
+            gem_models = list_gemini_models("AIza-test")
+            self.assertEqual(gem_models, ["gemini-2.5-pro", "gemini-2.5-flash"])
+            self.assertEqual(mock_gem.call_count, 2)
+
+        # 5. Missing API keys for external cloud providers report requires_api_key=True without network calls
+        with patch.dict("os.environ", {}, clear=True):
+            for prov in ("groq", "gemini", "anthropic", "openai"):
+                res = list_provider_models(LLMConfig(provider=prov, model="", base_url="", api_key=""))
+                self.assertFalse(res["ok"])
+                self.assertTrue(res["requires_api_key"], f"{prov} should require an API key")
+                self.assertEqual(res["models"], [])
+
+            # Local OpenAI-compatible server (e.g., LM Studio) does NOT require an API key
+            with patch("fractardom.llm._http_json", return_value={"data": [{"id": "local-mistral-7b"}]}):
+                local_res = list_provider_models(
+                    LLMConfig(provider="openai", model="", base_url="http://localhost:1234/v1", api_key="")
+                )
+                self.assertTrue(local_res["ok"])
+                self.assertFalse(local_res["requires_api_key"])
+                self.assertEqual(local_res["models"], ["local-mistral-7b"])
 
     def test_fixed_combat_rules_and_llm_narration_separation(self) -> None:
         db, _ = create_campaign(
@@ -898,6 +995,74 @@ class TestFractardomHTTPAPI(unittest.TestCase):
         status, deleted = self._req("DELETE", f"/api/games/{game_id}")
         self.assertEqual(status, 200)
         self.assertTrue(deleted["deleted"])
+
+    def test_http_llm_models_endpoint_session_and_env_keys(self) -> None:
+        # 1. Missing API key returns requires_api_key=True and key_source='none'
+        with patch.dict("os.environ", {}, clear=True):
+            status, res = self._req(
+                "POST",
+                "/api/llm/models",
+                {"provider": "groq", "base_url": "https://api.groq.com/openai/v1", "api_key": ""},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["requires_api_key"])
+            self.assertEqual(res["key_source"], "none")
+            self.assertEqual(res["models"], [])
+
+        # 2. Providing a valid API key populates live models and caches the key in session memory
+        fake_groq = {"data": [{"id": "llama-3.3-70b-versatile", "active": True}, {"id": "qwen-qwq-32b", "active": True}]}
+        with patch("fractardom.llm._http_json", return_value=fake_groq):
+            status, res = self._req(
+                "POST",
+                "/api/llm/models",
+                {"provider": "groq", "base_url": "https://api.groq.com/openai/v1", "api_key": "gsk_valid"},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["key_source"], "input")
+            self.assertEqual(res["models"], ["llama-3.3-70b-versatile", "qwen-qwq-32b"])
+            self.assertEqual(self.server.session_api_keys.get("groq"), "gsk_valid")
+
+        # 3. Failed fetch with an invalid key must NOT overwrite the valid session key
+        with patch("fractardom.llm._http_json", side_effect=LLMError("Erreur HTTP 401")):
+            status, bad = self._req(
+                "POST",
+                "/api/llm/models",
+                {"provider": "groq", "base_url": "https://api.groq.com/openai/v1", "api_key": "gsk_bad"},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(bad["ok"])
+            self.assertEqual(self.server.session_api_keys.get("groq"), "gsk_valid")
+
+        # 4. Subsequent request without api_key automatically uses session key and reflects updated provider models
+        updated_groq = {"data": [{"id": "llama-4-scout-17b", "active": True}]}
+        with patch("fractardom.llm._http_json", return_value=updated_groq):
+            status, res2 = self._req(
+                "POST",
+                "/api/llm/models",
+                {"provider": "groq", "base_url": "https://api.groq.com/openai/v1", "api_key": ""},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["key_source"], "session")
+            self.assertEqual(res2["models"], ["llama-4-scout-17b"])
+
+        # 5. Environment variable API key works automatically with no input/session key
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-ant-env"}, clear=True):
+            with patch(
+                "fractardom.llm._http_json",
+                return_value={"data": [{"id": "claude-sonnet-4-6"}], "has_more": False},
+            ):
+                status, res3 = self._req(
+                    "POST",
+                    "/api/llm/models",
+                    {"provider": "anthropic", "base_url": "https://api.anthropic.com/v1", "api_key": ""},
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(res3["ok"])
+                self.assertEqual(res3["key_source"], "env")
+                self.assertEqual(res3["models"], ["claude-sonnet-4-6"])
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ from .llm import (
     LLMError,
     list_ollama_models,
     list_openrouter_free_models,
+    list_provider_models,
     test_llm_connection,
 )
 from .world import (
@@ -260,15 +261,45 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            if path == "/api/llm/test":
+            if path == "/api/llm/models":
+                provider = str(body.get("provider") or "ollama").lower().strip()
+                base_url = str(body.get("base_url") or "")
+                input_key = str(body.get("api_key") or "").strip()
+                if input_key:
+                    effective_key = input_key
+                    key_source = "input"
+                elif self.server.session_api_keys.get(provider):
+                    effective_key = self.server.session_api_keys[provider]
+                    key_source = "session"
+                else:
+                    effective_key = ""
+                    key_source = "env" if LLMConfig(provider=provider).env_api_key() else "none"
+
                 cfg = LLMConfig(
-                    provider=str(body.get("provider", "ollama")),
-                    model=str(body.get("model", "llama3.1")),
-                    base_url=str(body.get("base_url", "")),
-                    api_key=str(body.get("api_key", "")),
+                    provider=provider,
+                    model="",
+                    base_url=base_url,
+                    api_key=effective_key,
                 )
-                if cfg.api_key:
-                    self.server.session_api_keys[cfg.provider] = cfg.api_key
+                res = list_provider_models(cfg)
+                if input_key and res.get("ok"):
+                    self.server.session_api_keys[provider] = input_key
+                res["key_source"] = key_source
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/llm/test":
+                provider = str(body.get("provider") or "ollama").lower().strip()
+                input_key = str(body.get("api_key") or "").strip()
+                effective_key = input_key or self.server.session_api_keys.get(provider, "")
+                cfg = LLMConfig(
+                    provider=provider,
+                    model=str(body.get("model") or ""),
+                    base_url=str(body.get("base_url") or ""),
+                    api_key=effective_key,
+                )
+                if input_key:
+                    self.server.session_api_keys[provider] = input_key
                 self._send_json(HTTPStatus.OK, test_llm_connection(cfg))
                 return
 

@@ -12,9 +12,10 @@ const appState = {
   busy: false,
   dbInspection: null,
   activeDbTab: "characters",
-  ollamaModels: [],
-  openrouterModels: [],
-  geminiModels: [],
+  providerModels: {},
+  modelFetchSeq: { ng: 0, set: 0 },
+  modelFetchTimers: { ng: null, set: null },
+  lastModelFetchKey: { ng: "", set: "" },
   selectedHealTargetId: null,
   highlightedHealItemId: null,
   mapMode: "world",
@@ -24,46 +25,60 @@ const appState = {
 
 const PROVIDER_DEFAULTS = {
   ollama: {
-    model: "llama3.1",
+    label: "Ollama",
+    model: "",
     baseUrl: "http://localhost:11434",
     apiKeyUrl: null,
     apiKeyHint: "",
+    apiKeyPlaceholder: "Non requise pour Ollama local",
   },
   gemini: {
-    model: "gemini-3.5-flash-lite",
+    label: "Google Gemini",
+    model: "",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
     apiKeyUrl: "https://aistudio.google.com/apikey",
     apiKeyHint: "Ouvrir Google AI Studio (clé API gratuite disponible)",
+    apiKeyPlaceholder: "Clé API Gemini (ou variable GEMINI_API_KEY)",
   },
   groq: {
-    model: "llama-3.3-70b-versatile",
+    label: "Groq",
+    model: "",
     baseUrl: "https://api.groq.com/openai/v1",
     apiKeyUrl: "https://console.groq.com/keys",
     apiKeyHint: "Ouvrir Groq Console (clé API gratuite disponible)",
+    apiKeyPlaceholder: "Clé API Groq (ou variable GROQ_API_KEY)",
   },
   openrouter: {
-    model: "openrouter/free",
+    label: "OpenRouter",
+    model: "",
     baseUrl: "https://openrouter.ai/api/v1",
     apiKeyUrl: "https://openrouter.ai/keys",
     apiKeyHint: "Ouvrir OpenRouter (clé API gratuite pour openrouter/free et modèles :free)",
+    apiKeyPlaceholder: "Clé API OpenRouter (ou variable OPENROUTER_API_KEY)",
   },
   openai: {
-    model: "gpt-4o-mini",
+    label: "OpenAI / Compatible",
+    model: "",
     baseUrl: "https://api.openai.com/v1",
     apiKeyUrl: "https://openrouter.ai/keys",
     apiKeyHint: "Obtenir une clé API OpenAI / compatible (ou gratuite via OpenRouter)",
+    apiKeyPlaceholder: "Clé API (optionnelle en local, ou variable OPENAI_API_KEY)",
   },
   anthropic: {
-    model: "claude-3-5-sonnet-latest",
+    label: "Anthropic",
+    model: "",
     baseUrl: "https://api.anthropic.com/v1",
     apiKeyUrl: "https://console.anthropic.com/settings/keys",
     apiKeyHint: "Ouvrir la console Anthropic pour créer une clé API",
+    apiKeyPlaceholder: "Clé API Anthropic (ou variable ANTHROPIC_API_KEY)",
   },
   offline: {
+    label: "Hors-ligne",
     model: "chroniqueur-local",
     baseUrl: "",
     apiKeyUrl: null,
     apiKeyHint: "",
+    apiKeyPlaceholder: "Non requise en mode hors-ligne",
   },
 };
 
@@ -94,11 +109,16 @@ function resolveProviderApiKeyLink(provider, baseUrl = "") {
 function syncProviderActions(prefix) {
   const provider = $(`${prefix}-provider`)?.value || "ollama";
   const baseUrl = $(`${prefix}-base-url`)?.value || "";
-  const ollamaBtn = $(`btn-${prefix}-fetch-ollama`);
+  const fetchBtn = $(`btn-${prefix}-fetch-models`);
   const keyLink = $(`btn-${prefix}-get-api-key`);
+  const apiKeyInp = $(`${prefix}-api-key`);
 
-  if (ollamaBtn) {
-    ollamaBtn.classList.toggle("hidden", provider !== "ollama");
+  if (fetchBtn) {
+    fetchBtn.classList.toggle("hidden", provider === "offline");
+  }
+  if (apiKeyInp) {
+    const def = PROVIDER_DEFAULTS[provider];
+    apiKeyInp.placeholder = def?.apiKeyPlaceholder || "Clé API (optionnelle si variable d'env.)";
   }
   if (keyLink) {
     const info = resolveProviderApiKeyLink(provider, baseUrl);
@@ -1138,117 +1158,198 @@ async function startEncounter(enemyKeys) {
 function getModelValue(prefix) {
   const sel = $(`${prefix}-model-select`);
   const inp = $(`${prefix}-model`);
-  if (sel && !sel.classList.contains("hidden") && sel.value) {
+  if (sel && !sel.classList.contains("hidden") && !sel.disabled && sel.value) {
     return sel.value.trim();
   }
-  return (inp?.value || "").trim();
+  if (inp && !inp.classList.contains("hidden")) {
+    return (inp.value || "").trim();
+  }
+  return "";
 }
 
-function syncModelControl(prefix, models) {
-  const provider = $(`${prefix}-provider`)?.value;
+function syncModelControl(prefix, models, options = {}) {
+  const { loading = false, requiresApiKey = false, keepExistingInput = false } = options;
+  const provider = $(`${prefix}-provider`)?.value || "ollama";
   const inp = $(`${prefix}-model`);
   const sel = $(`${prefix}-model-select`);
   if (!inp || !sel) return;
 
-  const list = Array.isArray(models) ? models.filter(Boolean) : [];
-  const useDropdown = (provider === "ollama" || provider === "openrouter" || provider === "gemini") && list.length > 0;
+  if (provider === "offline") {
+    sel.disabled = false;
+    sel.classList.add("hidden");
+    inp.value = "chroniqueur-local";
+    inp.classList.remove("hidden");
+    return;
+  }
 
-  if (useDropdown) {
-    const currentVal = (inp.value || sel.value || "").trim();
+  if (loading) {
+    sel.innerHTML = `<option value="">⏳ Chargement des modèles...</option>`;
+    sel.disabled = true;
+    sel.classList.remove("hidden");
+    inp.classList.add("hidden");
+    return;
+  }
+
+  const list = Array.isArray(models) ? models.filter(Boolean) : [];
+  if (list.length > 0) {
+    const currentVal = (inp.value || (!sel.disabled ? sel.value : "") || "").trim();
     sel.innerHTML = list
       .map((m) => {
         const label = m === "openrouter/free" ? "openrouter/free (routeur gratuit auto)" : m;
         return `<option value="${escapeHtml(m)}">${escapeHtml(label)}</option>`;
       })
       .join("");
+    sel.disabled = false;
     sel.value = list.includes(currentVal) ? currentVal : list[0];
     inp.value = sel.value;
     sel.classList.remove("hidden");
     inp.classList.add("hidden");
-  } else {
-    sel.classList.add("hidden");
-    inp.classList.remove("hidden");
-  }
-}
-
-async function fetchOpenRouterModels(prefix, { silent = false } = {}) {
-  const provider = $(`${prefix}-provider`)?.value;
-  const baseUrl = $(`${prefix}-base-url`).value.trim() || "https://openrouter.ai/api/v1";
-  const statusEl = $(`${prefix}-llm-status`);
-  if (provider !== "openrouter") {
     return;
   }
+
+  if (requiresApiKey && !keepExistingInput) {
+    sel.innerHTML = `<option value="">🔑 Clé API requise pour lister les modèles</option>`;
+    sel.disabled = true;
+    sel.classList.remove("hidden");
+    inp.value = "";
+    inp.classList.add("hidden");
+    return;
+  }
+
+  sel.disabled = false;
+  sel.classList.add("hidden");
+  inp.placeholder = requiresApiKey
+    ? "Saisissez votre clé API pour charger la liste..."
+    : "Nom du modèle (saisie manuelle)";
+  inp.classList.remove("hidden");
+}
+
+function formatKeySourceHint(keySource) {
+  if (keySource === "env") return " (clé détectée via variable d'env.)";
+  if (keySource === "session") return " (clé de session active)";
+  return "";
+}
+
+async function fetchProviderModels(prefix, { silent = false, preserveExistingOnKeyRequired = false, force = false } = {}) {
+  const provider = $(`${prefix}-provider`)?.value || "ollama";
+  const baseUrl = ($(`${prefix}-base-url`)?.value || "").trim();
+  const apiKey = ($(`${prefix}-api-key`)?.value || "").trim();
+  const statusEl = $(`${prefix}-llm-status`);
+  const providerLabel = PROVIDER_DEFAULTS[provider]?.label || provider;
+
+  if (appState.modelFetchTimers[prefix]) {
+    clearTimeout(appState.modelFetchTimers[prefix]);
+    appState.modelFetchTimers[prefix] = null;
+  }
+
+  if (provider === "offline") {
+    appState.lastModelFetchKey[prefix] = `offline||`;
+    syncModelControl(prefix, ["chroniqueur-local"]);
+    if (statusEl) statusEl.textContent = "";
+    return;
+  }
+
+  const fetchKey = `${provider}|${baseUrl}|${apiKey}`;
+  if (!force && appState.lastModelFetchKey[prefix] === fetchKey && (appState.providerModels[provider]?.length || 0) > 0) {
+    syncModelControl(prefix, appState.providerModels[provider]);
+    return;
+  }
+
+  const seq = (appState.modelFetchSeq[prefix] = (appState.modelFetchSeq[prefix] || 0) + 1);
+  const existingModel = ($(`${prefix}-model`)?.value || "").trim();
+  syncModelControl(prefix, [], { loading: true });
+  if (statusEl && !silent) {
+    statusEl.textContent = `⏳ Chargement des modèles ${providerLabel}...`;
+  }
+
   try {
-    const data = await api(`/api/llm/openrouter-models?base_url=${encodeURIComponent(baseUrl)}`);
-    if (data.ok && data.models?.length) {
-      appState.openrouterModels = data.models;
-      syncModelControl(prefix, data.models);
-      if (!silent && statusEl) {
-        statusEl.textContent = `✅ ${data.models.length} modèle(s) gratuit(s) OpenRouter disponible(s).`;
-      }
-    } else {
-      syncModelControl(prefix, ["openrouter/free"]);
+    const data = await api("/api/llm/models", {
+      method: "POST",
+      body: { provider, base_url: baseUrl, api_key: apiKey },
+    });
+    // Ignore stale responses if the user switched provider or triggered a newer fetch
+    if (seq !== appState.modelFetchSeq[prefix] || $(`${prefix}-provider`)?.value !== provider) {
+      return;
     }
-  } catch {
-    syncModelControl(prefix, ["openrouter/free"]);
-  }
-}
 
-async function fetchOllamaModels(prefix, { silent = false } = {}) {
-  const provider = $(`${prefix}-provider`)?.value;
-  const baseUrl = $(`${prefix}-base-url`).value.trim() || "http://localhost:11434";
-  const statusEl = $(`${prefix}-llm-status`);
-  if (provider !== "ollama") {
-    syncModelControl(prefix, []);
-    return;
-  }
-  if (!silent && statusEl) {
-    statusEl.textContent = "Interrogation d'Ollama...";
-  }
-  try {
-    const data = await api(`/api/llm/ollama-models?base_url=${encodeURIComponent(baseUrl)}`);
-    if (data.ok && data.models?.length) {
-      appState.ollamaModels = data.models;
+    appState.lastModelFetchKey[prefix] = fetchKey;
+
+    if (data.ok && Array.isArray(data.models) && data.models.length > 0) {
+      appState.providerModels[provider] = data.models;
       syncModelControl(prefix, data.models);
+      const selectedModel = getModelValue(prefix);
+      const replacedHint =
+        existingModel && !data.models.includes(existingModel) && selectedModel
+          ? ` — modèle précédent introuvable, sélectionné : ${selectedModel}`
+          : "";
       if (statusEl) {
-        statusEl.textContent = `✅ ${data.models.length} modèle(s) Ollama détecté(s).`;
+        statusEl.textContent = `✅ ${data.models.length} modèle(s) ${providerLabel} disponible(s)${formatKeySourceHint(data.key_source)}${replacedHint}.`;
+      }
+    } else if (data.requires_api_key) {
+      appState.providerModels[provider] = [];
+      syncModelControl(prefix, [], {
+        requiresApiKey: true,
+        keepExistingInput: Boolean(preserveExistingOnKeyRequired && existingModel),
+      });
+      if (statusEl) {
+        statusEl.textContent = `🔑 ${data.error || `Saisissez votre clé API ${providerLabel} pour charger les modèles.`}`;
       }
     } else {
-      appState.ollamaModels = [];
-      syncModelControl(prefix, []);
-      if (!silent && statusEl) {
-        statusEl.textContent = `⚠️ ${data.error || "Aucun modèle trouvé sur Ollama."}`;
+      appState.providerModels[provider] = [];
+      syncModelControl(prefix, [], { requiresApiKey: false });
+      if (statusEl) {
+        statusEl.textContent = `⚠️ ${data.error || `Aucun modèle trouvé pour ${providerLabel}.`}`;
       }
     }
   } catch (err) {
-    appState.ollamaModels = [];
-    syncModelControl(prefix, []);
-    if (!silent && statusEl) {
+    if (seq !== appState.modelFetchSeq[prefix] || $(`${prefix}-provider`)?.value !== provider) {
+      return;
+    }
+    appState.providerModels[provider] = [];
+    syncModelControl(prefix, [], { requiresApiKey: false });
+    if (statusEl) {
       statusEl.textContent = `⚠️ ${err.message}`;
     }
   }
 }
 
+function scheduleProviderModelsFetch(prefix, delayMs = 450) {
+  if (appState.modelFetchTimers[prefix]) {
+    clearTimeout(appState.modelFetchTimers[prefix]);
+  }
+  const provider = $(`${prefix}-provider`)?.value || "ollama";
+  if (provider === "offline" || provider === "ollama") return;
+  appState.modelFetchTimers[prefix] = setTimeout(() => {
+    appState.modelFetchTimers[prefix] = null;
+    fetchProviderModels(prefix, { silent: false, force: true });
+  }, delayMs);
+}
+
 async function testLLM(prefix) {
   const statusEl = $(`${prefix}-llm-status`);
   statusEl.textContent = "Test de connexion en cours...";
-  const res = await api("/api/llm/test", {
-    method: "POST",
-    body: {
-      provider: $(`${prefix}-provider`).value,
-      model: getModelValue(prefix),
-      base_url: $(`${prefix}-base-url`).value,
-      api_key: $(`${prefix}-api-key`).value,
-    },
-  });
-  if (res.provider === "ollama" && Array.isArray(res.models)) {
-    appState.ollamaModels = res.models;
-    syncModelControl(prefix, res.models);
-  } else if (res.provider === "gemini" && Array.isArray(res.models) && res.models.length) {
-    appState.geminiModels = res.models;
-    syncModelControl(prefix, res.models);
+  const provider = $(`${prefix}-provider`).value;
+  try {
+    const res = await api("/api/llm/test", {
+      method: "POST",
+      body: {
+        provider,
+        model: getModelValue(prefix),
+        base_url: $(`${prefix}-base-url`).value,
+        api_key: $(`${prefix}-api-key`).value,
+      },
+    });
+    if (Array.isArray(res.models) && res.models.length) {
+      appState.providerModels[res.provider] = res.models;
+      if (res.model) {
+        $(`${prefix}-model`).value = res.model;
+      }
+      syncModelControl(prefix, res.models);
+    }
+    statusEl.textContent = (res.ok ? "✅ " : "❌ ") + res.message;
+  } catch (err) {
+    statusEl.textContent = "❌ " + err.message;
   }
-  statusEl.textContent = (res.ok ? "✅ " : "❌ ") + res.message;
 }
 
 async function openDbInspector() {
@@ -1700,14 +1801,8 @@ function bindStaticEvents() {
 
   const openNew = () => {
     openModal("modal-new-game");
-    const prov = $("ng-provider").value;
-    syncModelControl("ng", prov === "openrouter" ? appState.openrouterModels : appState.ollamaModels);
     syncProviderActions("ng");
-    if (prov === "ollama") {
-      fetchOllamaModels("ng", { silent: true });
-    } else if (prov === "openrouter") {
-      fetchOpenRouterModels("ng", { silent: true });
-    }
+    fetchProviderModels("ng", { silent: false, force: true });
   };
   $("btn-new-campaign").addEventListener("click", openNew);
   $("btn-landing-new").addEventListener("click", openNew);
@@ -1745,19 +1840,13 @@ function bindStaticEvents() {
     const m = appState.state.meta;
     $("set-provider").value = m.llm_provider || "ollama";
     $("set-model").value = m.llm_model || "";
-    $("set-base-url").value = m.llm_base_url || "";
+    $("set-base-url").value = m.llm_base_url || PROVIDER_DEFAULTS[$("set-provider").value]?.baseUrl || "";
     $("set-language").value = m.language || "fr";
     $("set-api-key").value = "";
     $("set-llm-status").textContent = "";
-    const setProv = $("set-provider").value;
-    syncModelControl("set", setProv === "openrouter" ? appState.openrouterModels : appState.ollamaModels);
     syncProviderActions("set");
     openModal("modal-llm");
-    if (setProv === "ollama") {
-      fetchOllamaModels("set", { silent: true });
-    } else if (setProv === "openrouter") {
-      fetchOpenRouterModels("set", { silent: true });
-    }
+    fetchProviderModels("set", { silent: false, preserveExistingOnKeyRequired: true, force: true });
   });
 
   // Keep hidden text input synced with dropdown selection
@@ -1768,67 +1857,61 @@ function bindStaticEvents() {
     $("set-model").value = e.target.value;
   });
 
-  // Provider change defaults & Ollama/OpenRouter dropdown toggling
-  $("ng-provider").addEventListener("change", (e) => {
-    const def = PROVIDER_DEFAULTS[e.target.value];
+  // Provider change defaults & automatic live model discovery
+  const onProviderChange = (prefix) => {
+    const provider = $(`${prefix}-provider`).value;
+    const def = PROVIDER_DEFAULTS[provider];
     if (def) {
-      $("ng-model").value = def.model;
-      $("ng-base-url").value = def.baseUrl;
+      $(`${prefix}-model`).value = def.model;
+      $(`${prefix}-base-url`).value = def.baseUrl;
     }
-    syncProviderActions("ng");
-    if (e.target.value === "ollama") {
-      syncModelControl("ng", appState.ollamaModels);
-      fetchOllamaModels("ng", { silent: true });
-    } else if (e.target.value === "openrouter") {
-      syncModelControl("ng", appState.openrouterModels.length ? appState.openrouterModels : ["openrouter/free"]);
-      fetchOpenRouterModels("ng", { silent: true });
-      $("ng-llm-status").textContent = "";
-    } else {
-      syncModelControl("ng", []);
-      $("ng-llm-status").textContent = "";
-    }
-  });
-  $("set-provider").addEventListener("change", (e) => {
-    const def = PROVIDER_DEFAULTS[e.target.value];
-    if (def) {
-      $("set-model").value = def.model;
-      $("set-base-url").value = def.baseUrl;
-    }
-    syncProviderActions("set");
-    if (e.target.value === "ollama") {
-      syncModelControl("set", appState.ollamaModels);
-      fetchOllamaModels("set", { silent: true });
-    } else if (e.target.value === "openrouter") {
-      syncModelControl("set", appState.openrouterModels.length ? appState.openrouterModels : ["openrouter/free"]);
-      fetchOpenRouterModels("set", { silent: true });
-      $("set-llm-status").textContent = "";
-    } else {
-      syncModelControl("set", []);
-      $("set-llm-status").textContent = "";
-    }
+    // Never carry over an API key from a different provider
+    $(`${prefix}-api-key`).value = "";
+    $(`${prefix}-llm-status`).textContent = "";
+    appState.lastModelFetchKey[prefix] = "";
+    syncProviderActions(prefix);
+    fetchProviderModels(prefix, { silent: false, force: true });
+  };
+
+  $("ng-provider").addEventListener("change", () => onProviderChange("ng"));
+  $("set-provider").addEventListener("change", () => onProviderChange("set"));
+
+  // Re-fetch live models automatically when Base URL or API key changes
+  ["ng", "set"].forEach((prefix) => {
+    $(`${prefix}-base-url`).addEventListener("change", () => {
+      syncProviderActions(prefix);
+      fetchProviderModels(prefix, { silent: false, force: true });
+    });
+    $(`${prefix}-api-key`).addEventListener("input", () => {
+      scheduleProviderModelsFetch(prefix, 450);
+    });
+    $(`${prefix}-api-key`).addEventListener("change", () => {
+      const provider = $(`${prefix}-provider`).value;
+      if (provider !== "offline" && provider !== "ollama") {
+        fetchProviderModels(prefix, { silent: false });
+      }
+    });
   });
 
-  $("ng-base-url").addEventListener("change", () => {
-    syncProviderActions("ng");
-    if ($("ng-provider").value === "ollama") {
-      fetchOllamaModels("ng", { silent: true });
-    }
-  });
-  $("set-base-url").addEventListener("change", () => {
-    syncProviderActions("set");
-    if ($("set-provider").value === "ollama") {
-      fetchOllamaModels("set", { silent: true });
-    }
-  });
-
-  $("btn-ng-fetch-ollama").addEventListener("click", () => fetchOllamaModels("ng"));
+  $("btn-ng-fetch-models").addEventListener("click", () => fetchProviderModels("ng", { silent: false, force: true }));
   $("btn-ng-test-llm").addEventListener("click", () => testLLM("ng"));
-  $("btn-set-fetch-ollama").addEventListener("click", () => fetchOllamaModels("set"));
+  $("btn-set-fetch-models").addEventListener("click", () => fetchProviderModels("set", { silent: false, force: true }));
   $("btn-set-test-llm").addEventListener("click", () => testLLM("set"));
 
   // Create new campaign
   $("new-game-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const llmProvider = $("ng-provider").value;
+    const llmModel = getModelValue("ng");
+    if (llmProvider !== "offline" && !llmModel) {
+      $("ng-llm-status").textContent =
+        "⚠️ Veuillez renseigner votre clé API ou sélectionner un modèle disponible avant de créer la partie.";
+      const apiKeyEl = $("ng-api-key");
+      if (apiKeyEl && !apiKeyEl.value.trim()) {
+        apiKeyEl.focus();
+      }
+      return;
+    }
     try {
       const payload = {
         title: $("ng-title").value.trim(),
@@ -1837,8 +1920,8 @@ function bindStaticEvents() {
         companion_keys: Array.from(appState.selectedNewCompanions),
         location_key: $("ng-location").value,
         language: $("ng-language").value,
-        llm_provider: $("ng-provider").value,
-        llm_model: getModelValue("ng"),
+        llm_provider: llmProvider,
+        llm_model: llmModel,
         llm_base_url: $("ng-base-url").value.trim(),
         api_key: $("ng-api-key").value.trim(),
       };
@@ -1859,11 +1942,18 @@ function bindStaticEvents() {
   $("llm-settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!appState.activeGameId) return;
+    const llmProvider = $("set-provider").value;
+    const llmModel = getModelValue("set");
+    if (llmProvider !== "offline" && !llmModel) {
+      $("set-llm-status").textContent =
+        "⚠️ Veuillez renseigner votre clé API ou sélectionner un modèle disponible avant d'enregistrer.";
+      return;
+    }
     const data = await api(`/api/games/${encodeURIComponent(appState.activeGameId)}/settings`, {
       method: "POST",
       body: {
-        llm_provider: $("set-provider").value,
-        llm_model: getModelValue("set"),
+        llm_provider: llmProvider,
+        llm_model: llmModel,
         llm_base_url: $("set-base-url").value.trim(),
         api_key: $("set-api-key").value.trim(),
         language: $("set-language").value,

@@ -857,6 +857,12 @@ body {
   border-color: var(--gold);
 }
 
+.field select:disabled {
+  opacity: 0.72;
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
 .quick-bar {
   display: flex;
   gap: 8px;

@@ -13,30 +13,79 @@ from dataclasses import dataclass
 from typing import Any
 
 
+_ENV_API_KEY_MAP: dict[str, tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY", "FRACTARDOM_API_KEY"),
+    "groq": ("GROQ_API_KEY", "FRACTARDOM_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY", "FRACTARDOM_API_KEY"),
+    "anthropic": ("ANTHROPIC_API_KEY", "FRACTARDOM_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "FRACTARDOM_API_KEY"),
+}
+
+_CLOUD_OPENAI_AUTH_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.openai.com",
+        "api.groq.com",
+        "api.mistral.ai",
+        "api.cerebras.ai",
+        "api.deepseek.com",
+        "api.together.xyz",
+        "api.x.ai",
+        "api.fireworks.ai",
+        "api.perplexity.ai",
+    }
+)
+
+_NON_CHAT_MODEL_TOKENS: tuple[str, ...] = (
+    "whisper",
+    "tts",
+    "dall-e",
+    "embedding",
+    "moderation",
+    "safeguard",
+    "llama-guard",
+    "prompt-guard",
+    "transcribe",
+    "realtime",
+    "gpt-image",
+    "chatgpt-image",
+    "sora",
+    "babbage",
+    "davinci",
+    "text-curie",
+    "text-ada",
+    "audio",
+    "speech",
+    "orpheus",
+    "rerank",
+    "text-search",
+    "text-similarity",
+    "code-search",
+    "imagen",
+    "veo",
+    "lyria",
+)
+
+
 @dataclass
 class LLMConfig:
-    provider: str = "ollama"  # ollama | openai | anthropic | gemini | offline
+    provider: str = "ollama"  # ollama | openai | groq | openrouter | anthropic | gemini | offline
     model: str = "llama3.1"
     base_url: str = "http://localhost:11434"
     api_key: str = ""
     temperature: float = 0.8
     timeout: int = 90
 
-    def resolved_api_key(self) -> str:
-        if self.api_key:
-            return self.api_key.strip()
-        env_map = {
-            "openai": ("OPENAI_API_KEY", "FRACTARDOM_API_KEY"),
-            "groq": ("GROQ_API_KEY", "FRACTARDOM_API_KEY"),
-            "openrouter": ("OPENROUTER_API_KEY", "FRACTARDOM_API_KEY"),
-            "anthropic": ("ANTHROPIC_API_KEY", "FRACTARDOM_API_KEY"),
-            "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "FRACTARDOM_API_KEY"),
-        }
-        for env_name in env_map.get(self.provider, ()):
+    def env_api_key(self) -> str:
+        for env_name in _ENV_API_KEY_MAP.get(self.provider, ()):
             val = os.environ.get(env_name, "").strip()
             if val:
                 return val
         return ""
+
+    def resolved_api_key(self) -> str:
+        if self.api_key and self.api_key.strip():
+            return self.api_key.strip()
+        return self.env_api_key()
 
     def resolved_base_url(self) -> str:
         if self.base_url and self.base_url.strip():
@@ -63,8 +112,11 @@ def _http_json(
     headers: dict[str, str] | None = None,
     timeout: int = 90,
     method: str | None = None,
-) -> dict[str, Any]:
-    req_headers = {"Accept": "application/json"}
+) -> Any:
+    req_headers = {
+        "Accept": "application/json",
+        "User-Agent": "Fractardom/0.1",
+    }
     if headers:
         req_headers.update(headers)
     data = None
@@ -184,11 +236,19 @@ def list_ollama_models(base_url: str = "http://localhost:11434") -> list[str]:
     return []
 
 
-def list_openrouter_free_models(base_url: str = "https://openrouter.ai/api/v1") -> list[str]:
+def list_openrouter_free_models(
+    base_url: str = "https://openrouter.ai/api/v1",
+    api_key: str = "",
+) -> list[str]:
     """Fetch currently available free models from OpenRouter, always placing 'openrouter/free' first."""
     url = f"{base_url.rstrip('/')}/models"
-    data = _http_json(url, timeout=10, method="GET")
-    items = data.get("data") or []
+    headers: dict[str, str] = {}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+        headers["HTTP-Referer"] = "http://localhost:8000"
+        headers["X-Title"] = "Fractardom"
+    data = _http_json(url, headers=headers or None, timeout=10, method="GET")
+    items = data.get("data") or [] if isinstance(data, dict) else []
     free_ids: list[str] = []
     for item in items:
         if not isinstance(item, dict):
@@ -213,32 +273,315 @@ def list_gemini_models(
     base_url: str = "https://generativelanguage.googleapis.com/v1beta",
 ) -> list[str]:
     """Fetch available Gemini generateContent models for the given API key."""
-    if not api_key:
+    if not api_key or not api_key.strip():
         return []
-    url = f"{base_url.rstrip('/')}/models"
-    data = _http_json(url, headers={"x-goog-api-key": api_key}, timeout=10, method="GET")
+    headers = {"x-goog-api-key": api_key.strip()}
+    base = base_url.rstrip("/")
     models: list[str] = []
-    for item in data.get("models") or []:
-        if not isinstance(item, dict):
-            continue
-        methods = item.get("supportedGenerationMethods") or []
-        if "generateContent" not in methods:
-            continue
-        raw_name = str(item.get("name") or "").strip()
-        short = raw_name.removeprefix("models/")
-        if not short.startswith("gemini"):
-            continue
-        if any(skip in short for skip in ("embedding", "imagen", "tts", "audio", "robotics", "computer-use")):
-            continue
-        if short not in models:
-            models.append(short)
+    page_token = ""
+    for _ in range(5):
+        params = {"pageSize": "1000"}
+        if page_token:
+            params["pageToken"] = page_token
+        url = f"{base}/models?{urllib.parse.urlencode(params)}"
+        data = _http_json(url, headers=headers, timeout=10, method="GET")
+        if not isinstance(data, dict):
+            break
+        for item in data.get("models") or []:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            raw_name = str(item.get("name") or "").strip()
+            short = raw_name.removeprefix("models/")
+            if not short.startswith("gemini"):
+                continue
+            lower = short.lower()
+            if any(
+                skip in lower
+                for skip in (
+                    "embedding",
+                    "imagen",
+                    "tts",
+                    "audio",
+                    "robotics",
+                    "computer-use",
+                    "veo",
+                    "lyria",
+                    "aqa",
+                    "bisection",
+                    "live",
+                )
+            ):
+                continue
+            if short not in models:
+                models.append(short)
+        next_token = str(data.get("nextPageToken") or "").strip()
+        if not next_token or next_token == page_token:
+            break
+        page_token = next_token
     models.sort(reverse=True)
-    # Put recommended lightweight flash models first if present
-    for preferred in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
-        if preferred in models:
-            models.remove(preferred)
-            models.insert(0, preferred)
     return models
+
+
+def list_openai_compatible_models(
+    base_url: str,
+    api_key: str = "",
+    provider: str = "openai",
+) -> list[str]:
+    """Fetch live chat-capable models from an OpenAI-compatible /models endpoint (Groq, OpenAI, Mistral, LM Studio...)."""
+    url = f"{base_url.rstrip('/')}/models"
+    headers: dict[str, str] = {}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    if "openrouter.ai" in base_url.lower():
+        headers["HTTP-Referer"] = "http://localhost:8000"
+        headers["X-Title"] = "Fractardom"
+    data = _http_json(url, headers=headers or None, timeout=10, method="GET")
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("data") or data.get("models") or []
+    else:
+        items = []
+
+    all_active: list[str] = []
+    chat_models: list[str] = []
+    seen_all: set[str] = set()
+    seen_chat: set[str] = set()
+
+    for item in items:
+        if isinstance(item, str):
+            mid = item.strip()
+        elif isinstance(item, dict):
+            if item.get("active") is False:
+                continue
+            mid = str(item.get("id") or item.get("name") or "").strip()
+        else:
+            continue
+        if not mid:
+            continue
+        if mid not in seen_all:
+            seen_all.add(mid)
+            all_active.append(mid)
+        lower = mid.lower()
+        if any(tok in lower for tok in _NON_CHAT_MODEL_TOKENS):
+            continue
+        if mid not in seen_chat:
+            seen_chat.add(mid)
+            chat_models.append(mid)
+
+    chosen = chat_models if chat_models else all_active
+    chosen.sort()
+    return chosen
+
+
+def list_anthropic_models(
+    api_key: str,
+    base_url: str = "https://api.anthropic.com/v1",
+) -> list[str]:
+    """Fetch live Claude models available for the given Anthropic API key."""
+    if not api_key or not api_key.strip():
+        return []
+    headers = {
+        "x-api-key": api_key.strip(),
+        "anthropic-version": "2023-06-01",
+    }
+    base = base_url.rstrip("/")
+    models: list[str] = []
+    after_id = ""
+    for _ in range(5):
+        params = {"limit": "100"}
+        if after_id:
+            params["after_id"] = after_id
+        url = f"{base}/models?{urllib.parse.urlencode(params)}"
+        data = _http_json(url, headers=headers, timeout=10, method="GET")
+        if not isinstance(data, dict):
+            break
+        for item in data.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip()
+            if mid and mid not in models:
+                models.append(mid)
+        if not data.get("has_more"):
+            break
+        next_id = str(data.get("last_id") or "").strip()
+        if not next_id or next_id == after_id:
+            break
+        after_id = next_id
+    return models
+
+
+def list_provider_models(config: LLMConfig) -> dict[str, Any]:
+    """Query the selected LLM provider's live API for models available to the user's account."""
+    provider = (config.provider or "offline").lower().strip()
+    if provider == "offline":
+        return {
+            "ok": True,
+            "provider": "offline",
+            "models": ["chroniqueur-local"],
+            "requires_api_key": False,
+        }
+
+    base_url = config.resolved_base_url()
+    api_key = config.resolved_api_key()
+
+    if provider == "ollama":
+        try:
+            models = list_ollama_models(base_url)
+            return {
+                "ok": True,
+                "provider": "ollama",
+                "models": models,
+                "requires_api_key": False,
+            }
+        except LLMError as exc:
+            return {
+                "ok": False,
+                "provider": "ollama",
+                "models": [],
+                "requires_api_key": False,
+                "error": str(exc),
+            }
+
+    if provider == "openrouter":
+        try:
+            models = list_openrouter_free_models(base_url, api_key=api_key)
+            return {
+                "ok": True,
+                "provider": "openrouter",
+                "models": models,
+                "requires_api_key": False,
+            }
+        except LLMError as exc:
+            return {
+                "ok": False,
+                "provider": "openrouter",
+                "models": [],
+                "requires_api_key": False,
+                "error": str(exc),
+            }
+
+    if provider == "gemini":
+        if not api_key:
+            return {
+                "ok": False,
+                "provider": "gemini",
+                "models": [],
+                "requires_api_key": True,
+                "error": "Renseignez votre clé API Gemini (ou variable GEMINI_API_KEY) pour charger automatiquement les modèles disponibles.",
+            }
+        try:
+            models = list_gemini_models(api_key, base_url)
+            return {
+                "ok": True,
+                "provider": "gemini",
+                "models": models,
+                "requires_api_key": False,
+            }
+        except LLMError as exc:
+            return {
+                "ok": False,
+                "provider": "gemini",
+                "models": [],
+                "requires_api_key": False,
+                "error": str(exc),
+            }
+
+    if provider == "groq":
+        if not api_key:
+            return {
+                "ok": False,
+                "provider": "groq",
+                "models": [],
+                "requires_api_key": True,
+                "error": "Renseignez votre clé API Groq (ou variable GROQ_API_KEY) pour charger automatiquement les modèles disponibles.",
+            }
+        try:
+            models = list_openai_compatible_models(base_url, api_key=api_key, provider="groq")
+            return {
+                "ok": True,
+                "provider": "groq",
+                "models": models,
+                "requires_api_key": False,
+            }
+        except LLMError as exc:
+            return {
+                "ok": False,
+                "provider": "groq",
+                "models": [],
+                "requires_api_key": False,
+                "error": str(exc),
+            }
+
+    if provider == "anthropic":
+        if not api_key:
+            return {
+                "ok": False,
+                "provider": "anthropic",
+                "models": [],
+                "requires_api_key": True,
+                "error": "Renseignez votre clé API Anthropic (ou variable ANTHROPIC_API_KEY) pour charger automatiquement les modèles disponibles.",
+            }
+        try:
+            models = list_anthropic_models(api_key, base_url)
+            return {
+                "ok": True,
+                "provider": "anthropic",
+                "models": models,
+                "requires_api_key": False,
+            }
+        except LLMError as exc:
+            return {
+                "ok": False,
+                "provider": "anthropic",
+                "models": [],
+                "requires_api_key": False,
+                "error": str(exc),
+            }
+
+    if provider == "openai":
+        host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+        if not api_key and host in _CLOUD_OPENAI_AUTH_HOSTS:
+            return {
+                "ok": False,
+                "provider": "openai",
+                "models": [],
+                "requires_api_key": True,
+                "error": "Renseignez votre clé API (ou variable OPENAI_API_KEY) pour charger automatiquement les modèles disponibles.",
+            }
+        try:
+            models = list_openai_compatible_models(base_url, api_key=api_key, provider="openai")
+            return {
+                "ok": True,
+                "provider": "openai",
+                "models": models,
+                "requires_api_key": False,
+            }
+        except LLMError as exc:
+            msg = str(exc)
+            needs_key = (not api_key) and ("HTTP 401" in msg or "HTTP 403" in msg)
+            return {
+                "ok": False,
+                "provider": "openai",
+                "models": [],
+                "requires_api_key": needs_key,
+                "error": (
+                    "Ce serveur exige une clé API pour lister les modèles disponibles."
+                    if needs_key
+                    else msg
+                ),
+            }
+
+    return {
+        "ok": False,
+        "provider": provider,
+        "models": [],
+        "requires_api_key": False,
+        "error": f"Fournisseur LLM non pris en charge : {provider}",
+    }
 
 
 def chat_completion(
@@ -386,14 +729,18 @@ def test_llm_connection(config: LLMConfig) -> dict[str, Any]:
         except LLMError as exc:
             return {"ok": False, "provider": "ollama", "message": str(exc), "models": []}
 
-    gemini_models: list[str] = []
-    if provider == "gemini":
-        api_key = config.resolved_api_key()
-        if api_key:
-            try:
-                gemini_models = list_gemini_models(api_key, config.resolved_base_url())
-            except LLMError:
-                gemini_models = []
+    listed = list_provider_models(config)
+    discovered_models: list[str] = listed.get("models") if listed.get("ok") else []
+
+    if not (config.model or "").strip() and discovered_models:
+        config = LLMConfig(
+            provider=config.provider,
+            model=discovered_models[0],
+            base_url=config.base_url,
+            api_key=config.api_key,
+            temperature=config.temperature,
+            timeout=config.timeout,
+        )
 
     try:
         reply = chat_completion(
@@ -405,13 +752,14 @@ def test_llm_connection(config: LLMConfig) -> dict[str, Any]:
         res: dict[str, Any] = {
             "ok": True,
             "provider": provider,
+            "model": config.model,
             "message": f"Connexion réussie ({config.model}) : {reply.strip()[:80]}",
         }
-        if gemini_models:
-            res["models"] = gemini_models
+        if discovered_models:
+            res["models"] = discovered_models
         return res
     except LLMError as exc:
         err_res: dict[str, Any] = {"ok": False, "provider": provider, "message": str(exc)}
-        if gemini_models:
-            err_res["models"] = gemini_models
+        if discovered_models:
+            err_res["models"] = discovered_models
         return err_res
