@@ -91,6 +91,9 @@
           <span id="loading-text">Le Maître du Jeu consulte les chroniques...</span>
         </div>
 
+        <!-- Dynamic Site Mission Proposal / Completion Opportunity Banner -->
+        <div id="mission-banner" class="mission-banner hidden"></div>
+
         <!-- Exploration Controls -->
         <div id="exploration-dock" class="action-dock">
           <div id="suggested-actions" class="suggested-actions"></div>
@@ -157,6 +160,16 @@
             <button type="button" class="btn btn-ghost" id="btn-combat-flee">
               🏃 Fuir (DEX)
             </button>
+          </div>
+        </div>
+
+        <!-- Mission Complete Banner -->
+        <div id="mission-complete-dock" class="mission-complete-dock hidden">
+          <h3 id="mission-complete-title">🏆 Mission accomplie !</h3>
+          <p id="mission-complete-summary" class="muted"></p>
+          <div class="btn-group" style="justify-content:center;margin-top:10px">
+            <button type="button" class="btn btn-primary" id="btn-mission-next-site">🗺️ Explorer un nouveau site</button>
+            <button type="button" class="btn btn-ghost" id="btn-mission-new-game">📜 Nouvelle Partie</button>
           </div>
         </div>
 
@@ -271,7 +284,7 @@
           </div>
           <div class="form-row-2">
             <label class="field">
-              <span>Clé API (en mémoire uniquement, jamais sauvée dans le .db)</span>
+              <span>Clé API (mémorisée localement, jamais sauvée dans le .db)</span>
               <input type="password" id="ng-api-key" placeholder="Non requise pour Ollama local" autocomplete="off" />
             </label>
             <div class="field field-end">
@@ -338,8 +351,8 @@
           <input type="text" id="set-base-url" />
         </label>
         <label class="field">
-          <span>Clé API (session mémoire uniquement)</span>
-          <input type="password" id="set-api-key" placeholder="Optionnel si variable d'environnement définie" autocomplete="off" />
+          <span>Clé API (mémorisée localement, jamais sauvée dans le .db)</span>
+          <input type="password" id="set-api-key" placeholder="Optionnel si déjà mémorisée ou variable d'env." autocomplete="off" />
         </label>
         <label class="field">
           <span>Langue de narration</span>
@@ -437,6 +450,25 @@
 
         <div id="map-detail-card" class="map-detail-card">
           <span class="muted">Cliquez sur un lieu ou une région de la carte pour voir ses détails ou vous y rendre.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Choose Next Expedition Site -->
+  <div id="modal-next-site" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-next-site"></div>
+    <div class="modal-box modal-lg">
+      <div class="modal-header">
+        <h3>🗺️ Choisir le prochain site d'exploration</h3>
+        <button type="button" class="btn-icon" data-close-modal="modal-next-site">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Votre groupe conserve son niveau, son expérience, son or et son inventaire. Sélectionnez un nouveau site de Fractardom à explorer :</p>
+        <div id="next-site-grid" class="choice-grid"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-next-site">Annuler</button>
+          <button type="button" class="btn btn-primary" id="btn-confirm-next-site">🗺️ Partir en expédition</button>
         </div>
       </div>
     </div>

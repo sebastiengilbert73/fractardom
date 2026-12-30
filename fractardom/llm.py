@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -100,6 +101,73 @@ class LLMConfig:
             "offline": "",
         }
         return defaults.get(self.provider, "")
+
+
+def provider_requires_api_key(provider: str, base_url: str = "") -> bool:
+    """Return True if sending chat completions to this provider/base_url requires an API key."""
+    prov = (provider or "offline").lower().strip()
+    if prov in ("offline", "ollama"):
+        return False
+    if prov in ("gemini", "groq", "anthropic", "openrouter"):
+        return True
+    if prov == "openai":
+        resolved = LLMConfig(provider="openai", base_url=base_url).resolved_base_url()
+        host = (urllib.parse.urlparse(resolved).hostname or "").lower()
+        return host in _CLOUD_OPENAI_AUTH_HOSTS
+    return False
+
+
+def default_api_keys_path() -> Path:
+    """Return the per-user local file path for saved API keys (never inside campaign .db files)."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "Fractardom" / "api_keys.json"
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "fractardom" / "api_keys.json"
+
+
+def load_saved_api_keys(path: Path | None = None) -> dict[str, str]:
+    """Load locally persisted provider API keys (outside campaign .db files)."""
+    target = path or default_api_keys_path()
+    try:
+        if not target.is_file():
+            return {}
+        raw = target.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        cleaned: dict[str, str] = {}
+        for k, v in data.items():
+            prov = str(k).lower().strip()
+            val = str(v).strip() if v is not None else ""
+            if prov and val:
+                cleaned[prov] = val
+        return cleaned
+    except (OSError, json.JSONDecodeError, TypeError):
+        return {}
+
+
+def persist_saved_api_keys(keys: dict[str, str], path: Path | None = None) -> None:
+    """Persist provider API keys to the local user config file with restricted permissions."""
+    target = path or default_api_keys_path()
+    cleaned = {
+        str(k).lower().strip(): str(v).strip()
+        for k, v in keys.items()
+        if str(k).strip() and str(v or "").strip()
+    }
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        tmp_path.replace(target)
+    except OSError:
+        # Never crash gameplay if the user config directory is read-only
+        pass
 
 
 class LLMError(RuntimeError):

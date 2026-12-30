@@ -15,20 +15,27 @@ from typing import Any
 
 from .db import DEFAULT_SAVES_DIR, delete_game, get_game_db, list_games
 from .engine import (
+    attempt_quest_completion,
     create_campaign,
+    depart_for_new_site,
     process_combat_turn,
     process_exploration_turn,
     process_out_of_combat_consumable,
     process_out_of_combat_heal_ability,
     process_rest,
+    respond_to_quest_proposal,
     trigger_encounter,
 )
 from .llm import (
     LLMConfig,
     LLMError,
+    default_api_keys_path,
     list_ollama_models,
     list_openrouter_free_models,
     list_provider_models,
+    load_saved_api_keys,
+    persist_saved_api_keys,
+    provider_requires_api_key,
     test_llm_connection,
 )
 from .world import (
@@ -44,18 +51,48 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 class FractardomServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer holding saves directory, per-game locks, and in-memory API keys."""
+    """ThreadingHTTPServer holding saves directory, per-game locks, and locally persisted API keys."""
 
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], saves_dir: Path = DEFAULT_SAVES_DIR):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        saves_dir: Path = DEFAULT_SAVES_DIR,
+        api_keys_path: Path | None = None,
+    ):
         super().__init__(server_address, FractardomRequestHandler)
         self.saves_dir = Path(saves_dir)
         self.saves_dir.mkdir(parents=True, exist_ok=True)
         self._locks_guard = threading.Lock()
+        self._keys_guard = threading.Lock()
         self._game_locks: dict[str, threading.Lock] = {}
-        # API keys live strictly in memory per session (never stored inside campaign .db files)
-        self.session_api_keys: dict[str, str] = {}
+        # API keys are persisted in a local user config file (never stored inside campaign .db files)
+        self.api_keys_path = Path(api_keys_path) if api_keys_path is not None else default_api_keys_path()
+        self.session_api_keys: dict[str, str] = load_saved_api_keys(self.api_keys_path)
+
+    def get_api_key(self, provider: str) -> str:
+        prov = (provider or "").lower().strip()
+        with self._keys_guard:
+            return self.session_api_keys.get(prov, "")
+
+    def set_api_key(self, provider: str, api_key: str) -> None:
+        prov = (provider or "").lower().strip()
+        val = (api_key or "").strip()
+        if not prov or not val:
+            return
+        with self._keys_guard:
+            self.session_api_keys[prov] = val
+            persist_saved_api_keys(self.session_api_keys, self.api_keys_path)
+
+    def clear_api_key(self, provider: str) -> None:
+        prov = (provider or "").lower().strip()
+        if not prov:
+            return
+        with self._keys_guard:
+            if prov in self.session_api_keys:
+                del self.session_api_keys[prov]
+                persist_saved_api_keys(self.session_api_keys, self.api_keys_path)
 
     def get_game_lock(self, game_id: str) -> threading.Lock:
         with self._locks_guard:
@@ -99,16 +136,64 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Le corps JSON doit être un objet.")
         return parsed
 
+    def _get_stored_api_key(self, provider: str) -> str:
+        prov = (provider or "").lower().strip()
+        if hasattr(self.server, "get_api_key"):
+            return self.server.get_api_key(prov)
+        return self.server.session_api_keys.get(prov, "")
+
+    def _store_api_key(self, provider: str, api_key: str) -> None:
+        prov = (provider or "").lower().strip()
+        val = (api_key or "").strip()
+        if not prov or not val:
+            return
+        if hasattr(self.server, "set_api_key"):
+            self.server.set_api_key(prov, val)
+        else:
+            self.server.session_api_keys[prov] = val
+
+    def _clear_stored_api_key(self, provider: str) -> None:
+        prov = (provider or "").lower().strip()
+        if not prov:
+            return
+        if hasattr(self.server, "clear_api_key"):
+            self.server.clear_api_key(prov)
+        else:
+            self.server.session_api_keys.pop(prov, None)
+
+    def _build_llm_status(self, meta: dict[str, Any]) -> dict[str, Any]:
+        provider = str(meta.get("llm_provider") or "ollama").lower().strip()
+        model = str(meta.get("llm_model") or "")
+        base_url = str(meta.get("llm_base_url") or "")
+        requires_key = provider_requires_api_key(provider, base_url)
+        stored = self._get_stored_api_key(provider)
+        if stored:
+            key_source = "saved"
+            has_key = True
+        elif LLMConfig(provider=provider).env_api_key():
+            key_source = "env"
+            has_key = True
+        else:
+            key_source = "none"
+            has_key = False
+        return {
+            "provider": provider,
+            "model": model,
+            "requires_api_key": requires_key,
+            "has_api_key": has_key,
+            "key_source": key_source,
+        }
+
     def _build_llm_config(self, game_meta: dict[str, Any], body_llm: dict[str, Any] | None) -> LLMConfig:
         override = body_llm if isinstance(body_llm, dict) else {}
-        provider = str(override.get("provider") or game_meta.get("llm_provider") or "ollama")
+        provider = str(override.get("provider") or game_meta.get("llm_provider") or "ollama").lower().strip()
         model = str(override.get("model") or game_meta.get("llm_model") or "llama3.1")
         base_url = str(override.get("base_url") or game_meta.get("llm_base_url") or "")
         api_key = str(override.get("api_key") or "").strip()
         if api_key:
-            self.server.session_api_keys[provider] = api_key
+            self._store_api_key(provider, api_key)
         else:
-            api_key = self.server.session_api_keys.get(provider, "")
+            api_key = self._get_stored_api_key(provider)
         return LLMConfig(
             provider=provider,
             model=model,
@@ -210,7 +295,11 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                 if not db:
                     self._send_error_json(HTTPStatus.NOT_FOUND, "Partie introuvable.")
                     return
-                self._send_json(HTTPStatus.OK, {"state": db.get_full_state()})
+                state = db.get_full_state()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"state": state, "llm_status": self._build_llm_status(state["meta"])},
+                )
                 return
 
             # /api/games/<id>/db
@@ -265,12 +354,13 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                 provider = str(body.get("provider") or "ollama").lower().strip()
                 base_url = str(body.get("base_url") or "")
                 input_key = str(body.get("api_key") or "").strip()
+                stored_key = self._get_stored_api_key(provider)
                 if input_key:
                     effective_key = input_key
                     key_source = "input"
-                elif self.server.session_api_keys.get(provider):
-                    effective_key = self.server.session_api_keys[provider]
-                    key_source = "session"
+                elif stored_key:
+                    effective_key = stored_key
+                    key_source = "saved"
                 else:
                     effective_key = ""
                     key_source = "env" if LLMConfig(provider=provider).env_api_key() else "none"
@@ -283,24 +373,34 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                 )
                 res = list_provider_models(cfg)
                 if input_key and res.get("ok"):
-                    self.server.session_api_keys[provider] = input_key
+                    self._store_api_key(provider, input_key)
                 res["key_source"] = key_source
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/llm/keys/clear":
+                provider = str(body.get("provider") or "").lower().strip()
+                if not provider:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "provider requis.")
+                    return
+                self._clear_stored_api_key(provider)
+                self._send_json(HTTPStatus.OK, {"ok": True, "provider": provider})
                 return
 
             if path == "/api/llm/test":
                 provider = str(body.get("provider") or "ollama").lower().strip()
                 input_key = str(body.get("api_key") or "").strip()
-                effective_key = input_key or self.server.session_api_keys.get(provider, "")
+                effective_key = input_key or self._get_stored_api_key(provider)
                 cfg = LLMConfig(
                     provider=provider,
                     model=str(body.get("model") or ""),
                     base_url=str(body.get("base_url") or ""),
                     api_key=effective_key,
                 )
-                if input_key:
-                    self.server.session_api_keys[provider] = input_key
-                self._send_json(HTTPStatus.OK, test_llm_connection(cfg))
+                res = test_llm_connection(cfg)
+                if input_key and res.get("ok"):
+                    self._store_api_key(provider, input_key)
+                self._send_json(HTTPStatus.OK, res)
                 return
 
             if path == "/api/games":
@@ -312,12 +412,12 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                     companion_keys = ["aldric", "orin"]
                 location_key = str(body.get("location_key") or "val_rouille")
                 language = str(body.get("language") or "fr")
-                llm_provider = str(body.get("llm_provider") or "ollama")
+                llm_provider = str(body.get("llm_provider") or "ollama").lower().strip()
                 llm_model = str(body.get("llm_model") or "llama3.1")
                 llm_base_url = str(body.get("llm_base_url") or "")
                 api_key = str(body.get("api_key") or "").strip()
                 if api_key:
-                    self.server.session_api_keys[llm_provider] = api_key
+                    self._store_api_key(llm_provider, api_key)
 
                 _, state = create_campaign(
                     title=title or f"Chronique de {player_name}",
@@ -331,7 +431,10 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                     llm_base_url=llm_base_url,
                     saves_dir=self.server.saves_dir,
                 )
-                self._send_json(HTTPStatus.CREATED, {"state": state})
+                self._send_json(
+                    HTTPStatus.CREATED,
+                    {"state": state, "llm_status": self._build_llm_status(state["meta"])},
+                )
                 return
 
             # Routes scoped to /api/games/<id>/...
@@ -347,20 +450,27 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                     meta = db.get_meta()
 
                     if subroute == "settings":
-                        provider = str(body.get("llm_provider") or meta.get("llm_provider", "ollama"))
+                        provider = str(body.get("llm_provider") or meta.get("llm_provider", "ollama")).lower().strip()
                         model = str(body.get("llm_model") or meta.get("llm_model", "llama3.1"))
                         base_url = str(body.get("llm_base_url") if "llm_base_url" in body else meta.get("llm_base_url", ""))
                         language = str(body.get("language") or meta.get("language", "fr"))
                         api_key = str(body.get("api_key") or "").strip()
                         if api_key:
-                            self.server.session_api_keys[provider] = api_key
+                            self._store_api_key(provider, api_key)
                         db.update_meta(
                             llm_provider=provider,
                             llm_model=model,
                             llm_base_url=base_url,
                             language=language,
                         )
-                        self._send_json(HTTPStatus.OK, {"state": db.get_full_state()})
+                        updated_state = db.get_full_state()
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "state": updated_state,
+                                "llm_status": self._build_llm_status(updated_state["meta"]),
+                            },
+                        )
                         return
 
                     if subroute == "action":
@@ -448,6 +558,30 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                             item_id=item_id,
                             target_id=str(target_id) if target_id else None,
                         )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if subroute == "mission/respond":
+                        accept = bool(body.get("accept"))
+                        cfg = self._build_llm_config(meta, body.get("llm"))
+                        res = respond_to_quest_proposal(db, accept=accept, llm_config=cfg)
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if subroute == "mission/complete":
+                        approach = str(body.get("approach") or "seize")
+                        cfg = self._build_llm_config(meta, body.get("llm"))
+                        res = attempt_quest_completion(db, approach=approach, llm_config=cfg)
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if subroute == "mission/depart":
+                        site_key = str(body.get("site_key") or "").strip()
+                        if not site_key:
+                            self._send_error_json(HTTPStatus.BAD_REQUEST, "site_key requis.")
+                            return
+                        cfg = self._build_llm_config(meta, body.get("llm"))
+                        res = depart_for_new_site(db, site_key=site_key, llm_config=cfg)
                         self._send_json(HTTPStatus.OK, res)
                         return
 

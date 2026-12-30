@@ -13,10 +13,13 @@ from unittest.mock import patch
 
 from fractardom.db import GameDatabase, get_game_db, list_games
 from fractardom.engine import (
+    attempt_quest_completion,
     create_campaign,
+    depart_for_new_site,
     process_combat_turn,
     process_exploration_turn,
     process_rest,
+    respond_to_quest_proposal,
     trigger_encounter,
 )
 from fractardom.llm import (
@@ -857,13 +860,182 @@ class TestFractardomCore(unittest.TestCase):
             any("rechargés" in h["content"] for h in long_res["state"]["history"] if h["entry_type"] == "system")
         )
 
+    def test_site_mission_proposal_refusal_acceptance_and_completion_lifecycle(self) -> None:
+        rng = random.Random(42)
+        db, state = create_campaign(
+            title="Test Mission Site",
+            player_name="Kaelen",
+            class_key="legionnaire",
+            companion_keys=["aldric", "orin"],
+            location_key="val_rouille",
+            llm_provider="offline",
+            saves_dir=self.saves_dir,
+            rng=rng,
+        )
+        cfg = LLMConfig(provider="offline")
+
+        # 1. Starts in 'exploring' with random proposal delay in [2, 4] and no forced active quest
+        m0 = state["mission"]["current"]
+        self.assertEqual(m0["status"], "exploring")
+        self.assertIn(m0["turns_until_proposal"], (2, 3, 4))
+        self.assertEqual(state["environment"]["active_quests"], [])
+
+        # 2. Explore turns until first quest is proposed
+        delay1 = m0["turns_until_proposal"]
+        last_res = None
+        for idx in range(delay1):
+            last_res = process_exploration_turn(db, "J'observe les arches et les ruines.", cfg, rng=rng)
+            cur = last_res["state"]["mission"]["current"]
+            if idx < delay1 - 1:
+                self.assertEqual(cur["status"], "exploring")
+            else:
+                self.assertEqual(cur["status"], "quest_proposed")
+                self.assertEqual(last_res["mission_event"]["type"], "quest_proposed")
+
+        q1_key = last_res["state"]["mission"]["current"]["quest"]["key"]  # type: ignore[index]
+
+        # 3. Refuse first quest -> returns to 'exploring' with a new random delay, then proposes a DIFFERENT quest
+        ref1 = respond_to_quest_proposal(db, accept=False, llm_config=cfg, rng=rng)
+        self.assertEqual(ref1["decision"], "refused")
+        m_after_ref1 = ref1["state"]["mission"]["current"]
+        self.assertEqual(m_after_ref1["status"], "exploring")
+        self.assertIn(q1_key, m_after_ref1["refused_quests"])
+        delay2 = m_after_ref1["turns_until_proposal"]
+        self.assertIn(delay2, (2, 3, 4))
+
+        for _ in range(delay2):
+            last_res = process_exploration_turn(db, "Je continue à explorer les décombres.", cfg, rng=rng)
+        m_prop2 = last_res["state"]["mission"]["current"]  # type: ignore[index]
+        self.assertEqual(m_prop2["status"], "quest_proposed")
+        q2_key = m_prop2["quest"]["key"]
+        self.assertNotEqual(q2_key, q1_key)
+
+        # 4. Refuse second quest -> third quest is also distinct
+        ref2 = respond_to_quest_proposal(db, accept=False, llm_config=cfg, rng=rng)
+        delay3 = ref2["state"]["mission"]["current"]["turns_until_proposal"]
+        for _ in range(delay3):
+            last_res = process_exploration_turn(db, "Je poursuis mon repérage dans les ruines.", cfg, rng=rng)
+        m_prop3 = last_res["state"]["mission"]["current"]  # type: ignore[index]
+        self.assertEqual(m_prop3["status"], "quest_proposed")
+        q3 = m_prop3["quest"]
+        self.assertNotIn(q3["key"], (q1_key, q2_key))
+
+        # 5. Accept third quest -> enters 'quest_active' with random opportunity delay in [2, 5]
+        acc = respond_to_quest_proposal(db, accept=True, llm_config=cfg, rng=rng)
+        self.assertEqual(acc["decision"], "accepted")
+        m_act = acc["state"]["mission"]["current"]
+        self.assertEqual(m_act["status"], "quest_active")
+        opp_delay = m_act["turns_until_opportunity"]
+        self.assertIn(opp_delay, (2, 3, 4, 5))
+        self.assertTrue(any(q3["title"] in line for line in acc["state"]["environment"]["active_quests"]))
+
+        # 6. Explore until completion opportunity arrives
+        for idx in range(opp_delay):
+            last_res = process_exploration_turn(db, "Je cherche des indices pour avancer vers l'objectif.", cfg, rng=rng)
+            cur = last_res["state"]["mission"]["current"]
+            if idx < opp_delay - 1:
+                self.assertEqual(cur["status"], "quest_active")
+            else:
+                self.assertEqual(cur["status"], "opportunity_ready")
+                self.assertEqual(last_res["mission_event"]["type"], "opportunity_ready")
+
+        # 7. Defer once -> returns to 'quest_active' briefly, then opportunity reappears
+        deferred = attempt_quest_completion(db, approach="defer", llm_config=cfg, rng=rng)
+        self.assertEqual(deferred["outcome"], "deferred")
+        retry_delay = deferred["state"]["mission"]["current"]["turns_until_opportunity"]
+        self.assertIn(retry_delay, (1, 2, 3))
+        for _ in range(retry_delay):
+            last_res = process_exploration_turn(db, "Je me prépare avant de revenir vers l'objectif.", cfg, rng=rng)
+        self.assertEqual(last_res["state"]["mission"]["current"]["status"], "opportunity_ready")  # type: ignore[index]
+
+        # 8. Complete via 'seize' (forcing a high roll so the skill check succeeds directly)
+        xp_before = db.get_player()["xp"]  # type: ignore[index]
+        gold_before = db.get_player()["gold"]  # type: ignore[index]
+        with patch("fractardom.rules.roll_d20", return_value={"roll": 18, "all_rolls": [18], "mode": "normal", "is_crit": False, "is_fumble": False}):
+            comp = attempt_quest_completion(db, approach="seize", llm_config=cfg, rng=rng)
+        self.assertEqual(comp["outcome"], "completed")
+        self.assertEqual(comp["state"]["meta"]["mode"], "mission_complete")
+        self.assertEqual(comp["state"]["mission"]["current"]["status"], "completed")
+        self.assertEqual(comp["state"]["mission"]["completed_count"], 1)
+        self.assertGreater(comp["state"]["player"]["xp"], xp_before)
+        self.assertGreater(comp["state"]["player"]["gold"], gold_before)
+
+        # Cannot keep exploring finished site without departing to a new site
+        with self.assertRaises(ValueError):
+            process_exploration_turn(db, "Je continue d'errer ici.", cfg, rng=rng)
+
+        # 9. Depart to a new site ('fer_brise') -> resets mission lifecycle & keeps hero progression
+        dep = depart_for_new_site(db, site_key="fer_brise", llm_config=cfg, rng=rng)
+        self.assertEqual(dep["state"]["meta"]["mode"], "exploration")
+        self.assertEqual(dep["state"]["mission"]["current"]["site_key"], "fer_brise")
+        self.assertEqual(dep["state"]["mission"]["current"]["status"], "exploring")
+        val_entry = next(s for s in dep["state"]["mission"]["available_sites"] if s["key"] == "val_rouille")
+        self.assertTrue(val_entry["completed"])
+
+        # 10. Test guardian-combat completion path on the second site
+        d_prop = dep["state"]["mission"]["current"]["turns_until_proposal"]
+        for _ in range(d_prop):
+            process_exploration_turn(db, "J'explore les remparts de Fer-Brisé.", cfg, rng=rng)
+        acc2 = respond_to_quest_proposal(db, accept=True, llm_config=cfg, rng=rng)
+        d_opp = acc2["state"]["mission"]["current"]["turns_until_opportunity"]
+        for _ in range(d_opp):
+            process_exploration_turn(db, "Je progresse vers la cible dans la forteresse.", cfg, rng=rng)
+        fight_res = attempt_quest_completion(db, approach="fight", llm_config=cfg, rng=rng)
+        self.assertEqual(fight_res["outcome"], "guardian_combat")
+        self.assertEqual(fight_res["state"]["meta"]["mode"], "combat")
+
+        # Defeat the guardian(s) -> mission auto-completes!
+        st = db.get_full_state()
+        assert st["combat"] is not None
+        for enemy in st["combat"]["enemies"]:
+            if enemy["is_alive"]:
+                db.update_character(enemy["id"], hp=1)
+        for _ in range(12):
+            st = db.get_full_state()
+            if not st["combat"]:
+                break
+            living = [e for e in st["combat"]["enemies"] if e["is_alive"]]
+            if not living:
+                break
+            process_combat_turn(db, "attack", cfg, target_id=living[0]["id"], rng=rng)
+
+        final_st = db.get_full_state()
+        self.assertEqual(final_st["meta"]["mode"], "mission_complete")
+        self.assertEqual(final_st["mission"]["current"]["status"], "completed")
+        self.assertEqual(final_st["mission"]["completed_count"], 2)
+
 
 class _DummyServer:
-    def __init__(self, saves_dir: Path):
+    def __init__(self, saves_dir: Path, api_keys_path: Path | None = None):
+        from fractardom.llm import load_saved_api_keys, persist_saved_api_keys
+
         self.saves_dir = saves_dir
         self._locks_guard = threading.Lock()
+        self._keys_guard = threading.Lock()
         self._game_locks: dict[str, threading.Lock] = {}
-        self.session_api_keys: dict[str, str] = {}
+        self.api_keys_path = api_keys_path or (saves_dir / ".test_api_keys.json")
+        self.session_api_keys: dict[str, str] = load_saved_api_keys(self.api_keys_path)
+        self._persist_fn = persist_saved_api_keys
+
+    def get_api_key(self, provider: str) -> str:
+        with self._keys_guard:
+            return self.session_api_keys.get((provider or "").lower().strip(), "")
+
+    def set_api_key(self, provider: str, api_key: str) -> None:
+        prov = (provider or "").lower().strip()
+        val = (api_key or "").strip()
+        if not prov or not val:
+            return
+        with self._keys_guard:
+            self.session_api_keys[prov] = val
+            self._persist_fn(self.session_api_keys, self.api_keys_path)
+
+    def clear_api_key(self, provider: str) -> None:
+        prov = (provider or "").lower().strip()
+        with self._keys_guard:
+            if prov in self.session_api_keys:
+                del self.session_api_keys[prov]
+                self._persist_fn(self.session_api_keys, self.api_keys_path)
 
     def get_game_lock(self, game_id: str) -> threading.Lock:
         with self._locks_guard:
@@ -1045,7 +1217,7 @@ class TestFractardomHTTPAPI(unittest.TestCase):
             )
             self.assertEqual(status, 200)
             self.assertTrue(res2["ok"])
-            self.assertEqual(res2["key_source"], "session")
+            self.assertEqual(res2["key_source"], "saved")
             self.assertEqual(res2["models"], ["llama-4-scout-17b"])
 
         # 5. Environment variable API key works automatically with no input/session key
@@ -1063,6 +1235,140 @@ class TestFractardomHTTPAPI(unittest.TestCase):
                 self.assertTrue(res3["ok"])
                 self.assertEqual(res3["key_source"], "env")
                 self.assertEqual(res3["models"], ["claude-sonnet-4-6"])
+
+    def test_http_mission_endpoints_end_to_end(self) -> None:
+        status, created = self._req(
+            "POST",
+            "/api/games",
+            {
+                "title": "Test Mission HTTP",
+                "player_name": "Vael",
+                "class_key": "pillard",
+                "companion_keys": ["aldric"],
+                "location_key": "val_rouille",
+                "llm_provider": "offline",
+                "llm_model": "chroniqueur-local",
+            },
+        )
+        self.assertEqual(status, 201)
+        game_id = created["state"]["meta"]["id"]
+        delay = created["state"]["mission"]["current"]["turns_until_proposal"]
+
+        # Explore until quest proposed
+        state = created["state"]
+        for _ in range(delay):
+            st_code, step = self._req("POST", f"/api/games/{game_id}/action", {"input": "J'explore prudemment les ruines."})
+            self.assertEqual(st_code, 200)
+            state = step["state"]
+        self.assertEqual(state["mission"]["current"]["status"], "quest_proposed")
+
+        # Accept via HTTP
+        st_code, accepted = self._req("POST", f"/api/games/{game_id}/mission/respond", {"accept": True})
+        self.assertEqual(st_code, 200)
+        self.assertEqual(accepted["decision"], "accepted")
+        opp_delay = accepted["state"]["mission"]["current"]["turns_until_opportunity"]
+
+        # Explore until opportunity ready
+        for _ in range(opp_delay):
+            st_code, step = self._req("POST", f"/api/games/{game_id}/action", {"input": "Je cherche l'objectif du site."})
+            self.assertEqual(st_code, 200)
+            state = step["state"]
+        self.assertEqual(state["mission"]["current"]["status"], "opportunity_ready")
+
+        # Complete via HTTP
+        with patch("fractardom.rules.roll_d20", return_value={"roll": 19, "all_rolls": [19], "mode": "normal", "is_crit": False, "is_fumble": False}):
+            st_code, comp = self._req("POST", f"/api/games/{game_id}/mission/complete", {"approach": "seize"})
+        self.assertEqual(st_code, 200)
+        self.assertEqual(comp["outcome"], "completed")
+        self.assertEqual(comp["state"]["meta"]["mode"], "mission_complete")
+
+        # Depart to a new site via HTTP
+        st_code, dep = self._req("POST", f"/api/games/{game_id}/mission/depart", {"site_key": "marbre_blanc"})
+        self.assertEqual(st_code, 200)
+        self.assertEqual(dep["state"]["meta"]["mode"], "exploration")
+        self.assertEqual(dep["state"]["mission"]["current"]["site_key"], "marbre_blanc")
+
+        # Clean up
+        self._req("DELETE", f"/api/games/{game_id}")
+
+    def test_api_key_persists_across_server_restart_and_reports_llm_status_on_load(self) -> None:
+        keys_file = self.saves_dir / "local_api_keys.json"
+        self.server = _DummyServer(saves_dir=self.saves_dir, api_keys_path=keys_file)
+
+        # 1. Create a Gemini game with an API key
+        status, created = self._req(
+            "POST",
+            "/api/games",
+            {
+                "title": "Ruines Croulantes",
+                "player_name": "Kaelen",
+                "class_key": "erudit",
+                "companion_keys": ["aldric"],
+                "location_key": "fer_brise",
+                "llm_provider": "gemini",
+                "llm_model": "gemini-2.5-flash",
+                "api_key": "AIza_test_secret_123",
+            },
+        )
+        self.assertEqual(status, 201)
+        game_id = created["state"]["meta"]["id"]
+        self.assertTrue(created["llm_status"]["has_api_key"])
+        self.assertEqual(created["llm_status"]["key_source"], "saved")
+
+        # Verify the API key is NOT written inside the campaign .db file
+        db_bytes = (self.saves_dir / f"{game_id}.db").read_bytes()
+        self.assertNotIn(b"AIza_test_secret_123", db_bytes)
+        self.assertTrue(keys_file.exists())
+
+        # 2. Simulate full server restart (new server instance reloading persisted local keys)
+        self.server = _DummyServer(saves_dir=self.saves_dir, api_keys_path=keys_file)
+
+        # 3. Loading the saved game reports the Gemini key is still available
+        status, loaded = self._req("GET", f"/api/games/{game_id}")
+        self.assertEqual(status, 200)
+        self.assertTrue(loaded["llm_status"]["requires_api_key"])
+        self.assertTrue(loaded["llm_status"]["has_api_key"])
+        self.assertEqual(loaded["llm_status"]["key_source"], "saved")
+
+        # 4. Taking an exploration turn after restart uses the persisted Gemini key (no offline fallback!)
+        captured_keys: list[str] = []
+
+        def fake_chat(config, system_prompt, user_prompt, expect_json=False):
+            captured_keys.append(config.resolved_api_key())
+            return json.dumps(
+                {
+                    "narration": "Maître Goren lève les yeux au-dessus de ses balances.",
+                    "companion_speech": [],
+                    "environment_updates": {},
+                    "state_changes": {},
+                    "start_combat": None,
+                    "suggested_actions": ["Lui parler"],
+                }
+            )
+
+        with patch("fractardom.engine.chat_completion", side_effect=fake_chat):
+            status, turn_res = self._req(
+                "POST",
+                f"/api/games/{game_id}/action",
+                {"input": "J'aborde Maître Goren."},
+            )
+        self.assertEqual(status, 200)
+        self.assertIsNone(turn_res["warning"])
+        self.assertEqual(captured_keys, ["AIza_test_secret_123"])
+
+        # 5. Clearing the saved key causes GET /api/games/<id> to warn proactively on load
+        with patch.dict("os.environ", {}, clear=True):
+            status, cleared = self._req("POST", "/api/llm/keys/clear", {"provider": "gemini"})
+            self.assertEqual(status, 200)
+            self.assertTrue(cleared["ok"])
+
+            status, loaded_no_key = self._req("GET", f"/api/games/{game_id}")
+            self.assertEqual(status, 200)
+            self.assertTrue(loaded_no_key["llm_status"]["requires_api_key"])
+            self.assertFalse(loaded_no_key["llm_status"]["has_api_key"])
+            self.assertEqual(loaded_no_key["llm_status"]["key_source"], "none")
+
+        self._req("DELETE", f"/api/games/{game_id}")
 
 
 if __name__ == "__main__":

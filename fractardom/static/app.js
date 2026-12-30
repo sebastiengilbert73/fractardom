@@ -5,6 +5,7 @@ const appState = {
   games: [],
   activeGameId: null,
   state: null,
+  llmStatus: null,
   selectedTargetId: null,
   selectedNewClass: "legionnaire",
   selectedNewCompanions: new Set(["aldric", "orin"]),
@@ -21,6 +22,7 @@ const appState = {
   mapMode: "world",
   mapFogEnabled: true,
   selectedMapItem: null,
+  selectedNextSiteKey: null,
 };
 
 const PROVIDER_DEFAULTS = {
@@ -186,14 +188,37 @@ function setLoading(isLoading, message = "Le Maître du Jeu consulte les chroniq
   });
 }
 
-function showWarning(msg) {
+function showWarning(msg, { showLlmBtn = false } = {}) {
   const el = $("warning-banner");
   if (!msg) {
     el.classList.add("hidden");
-    el.textContent = "";
+    el.innerHTML = "";
   } else {
-    el.textContent = "⚠️ " + msg;
+    const actionHtml = showLlmBtn
+      ? ` <button type="button" class="btn btn-xs btn-gold" id="btn-warning-open-llm">🔑 Configurer la clé API</button>`
+      : "";
+    el.innerHTML = `<span>⚠️ ${escapeHtml(msg)}</span>${actionHtml}`;
     el.classList.remove("hidden");
+    const btn = $("btn-warning-open-llm");
+    if (btn) {
+      btn.addEventListener("click", () => {
+        $("btn-open-llm")?.click();
+        setTimeout(() => $("set-api-key")?.focus(), 50);
+      });
+    }
+  }
+}
+
+function checkLoadedGameLlmStatus(llmStatus) {
+  appState.llmStatus = llmStatus || null;
+  if (llmStatus && llmStatus.requires_api_key && !llmStatus.has_api_key) {
+    const label = PROVIDER_DEFAULTS[llmStatus.provider]?.label || llmStatus.provider;
+    showWarning(
+      `Clé API ${label} absente sur cet appareil pour cette partie — saisissez-la une fois dans « LLM » (elle sera mémorisée localement hors du .db).`,
+      { showLlmBtn: true }
+    );
+  } else {
+    showWarning(null);
   }
 }
 
@@ -339,7 +364,7 @@ async function loadGame(gameId) {
     appState.activeGameId = gameId;
     appState.state = data.state;
     appState.selectedTargetId = null;
-    showWarning(null);
+    checkLoadedGameLlmStatus(data.llm_status);
     closeModal("modal-campaigns");
     closeModal("modal-new-game");
     $("landing-view").classList.add("hidden");
@@ -608,12 +633,70 @@ function renderEnvironment(env) {
   const quests = env.active_quests || [];
   const exits = env.nearby_exits || [];
   const features = env.notable_features || [];
+  const missionState = appState.state?.mission || null;
+  const curMission = missionState?.current || null;
+  const completedMissions = missionState?.completed || [];
+
+  let missionCardHtml = "";
+  if (curMission) {
+    const q = curMission.quest || {};
+    if (curMission.status === "exploring") {
+      missionCardHtml = `
+        <div class="mission-sidebar-card">
+          <div class="mission-sidebar-title">🧭 Exploration du site</div>
+          <div class="muted" style="font-size:12px">Explorez <strong>${escapeHtml(curMission.site_name)}</strong> — une quête vous sera proposée au fil de vos pas.</div>
+        </div>`;
+    } else if (curMission.status === "quest_proposed") {
+      missionCardHtml = `
+        <div class="mission-sidebar-card proposed">
+          <div class="mission-sidebar-title">${escapeHtml(q.icon || "📜")} Quête proposée</div>
+          <div style="font-size:12.5px;font-weight:600;color:#f4ebd8">${escapeHtml(q.title || "")}</div>
+          <div class="muted" style="font-size:11.5px;margin-top:2px">Acceptez ou refusez cette quête dans le bandeau d'action.</div>
+        </div>`;
+    } else if (curMission.status === "quest_active") {
+      missionCardHtml = `
+        <div class="mission-sidebar-card active">
+          <div class="mission-sidebar-title">🎯 Objectif de mission</div>
+          <div style="font-size:12.5px;font-weight:700;color:var(--gold)">${escapeHtml(q.icon || "📜")} ${escapeHtml(q.title || "")}</div>
+          <div style="font-size:12px;margin-top:3px">${escapeHtml(q.objective || "")}</div>
+          <div class="muted" style="font-size:11px;margin-top:4px">Continuez l'exploration pour obtenir une opportunité de compléter la quête.</div>
+        </div>`;
+    } else if (curMission.status === "opportunity_ready") {
+      missionCardHtml = `
+        <div class="mission-sidebar-card ready">
+          <div class="mission-sidebar-title">✨ Opportunité prête !</div>
+          <div style="font-size:12.5px;font-weight:700;color:#8ee5b8">${escapeHtml(q.icon || "🏆")} ${escapeHtml(q.title || "")}</div>
+          <div style="font-size:12px;margin-top:3px">${escapeHtml(q.objective || "")}</div>
+        </div>`;
+    } else if (curMission.status === "completed") {
+      missionCardHtml = `
+        <div class="mission-sidebar-card ready">
+          <div class="mission-sidebar-title">🏆 Site accompli</div>
+          <div style="font-size:12px">${escapeHtml(curMission.completion_summary || "Mission terminée !")}</div>
+        </div>`;
+    }
+  }
+
+  const completedHtml = completedMissions.length
+    ? `
+      <div class="inv-section-title">Missions accomplies (${completedMissions.length})</div>
+      <ul class="clickable-list">
+        ${completedMissions
+          .slice(0, 5)
+          .map((m) => `<li>🏆 <strong>${escapeHtml(m.quest?.title || m.site_name)}</strong> <span class="muted">(${escapeHtml(m.site_name)})</span></li>`)
+          .join("")}
+      </ul>`
+    : "";
 
   $("quests-content").innerHTML = `
-    <div class="inv-section-title" style="margin-top:0">Quêtes actives</div>
-    <ul class="clickable-list">
-      ${quests.length ? quests.map((q) => `<li>📜 ${escapeHtml(q)}</li>`).join("") : `<li class="muted">Aucune quête enregistrée.</li>`}
-    </ul>
+    ${missionCardHtml}
+    ${
+      quests.length && (!curMission || !["quest_active", "opportunity_ready"].includes(curMission.status))
+        ? `<div class="inv-section-title">Quêtes actives</div>
+           <ul class="clickable-list">${quests.map((q) => `<li>📜 ${escapeHtml(q)}</li>`).join("")}</ul>`
+        : ""
+    }
+    ${completedHtml}
     <div class="inv-section-title">Issues proches (cliquer pour y aller)</div>
     <ul class="clickable-list interactive" id="exits-list">
       ${exits.length ? exits.map((x) => `<li data-prefill="Je me dirige prudemment vers ${escapeHtml(x)}.">🧭 ${escapeHtml(x)}</li>`).join("") : `<li class="muted">-</li>`}
@@ -698,13 +781,92 @@ function renderChronicle(history) {
   feed.scrollTop = feed.scrollHeight;
 }
 
+function renderMissionBanner(st) {
+  const banner = $("mission-banner");
+  if (!banner) return;
+  const mode = st.meta?.mode;
+  const mission = st.mission?.current;
+  if (mode !== "exploration" || st.combat || !mission) {
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+    return;
+  }
+
+  const q = mission.quest || {};
+  if (mission.status === "quest_proposed" && q.title) {
+    const rewardBits = [`⭐ +${q.reward_xp || 180} XP`, `🪙 +${q.reward_gold || 45} po`];
+    if (q.reward_item?.name) rewardBits.push(`🏺 ${q.reward_item.name}`);
+    banner.className = "mission-banner proposed";
+    banner.innerHTML = `
+      <div class="mission-banner-head">
+        <div>
+          <span class="mission-tag">PROPOSITION DE QUÊTE</span>
+          <h4>${escapeHtml(q.icon || "📜")} ${escapeHtml(q.title)}</h4>
+        </div>
+        <span class="muted" style="font-size:11.5px">${escapeHtml(q.giver || "")}</span>
+      </div>
+      <p class="mission-banner-desc">${escapeHtml(q.proposal_hook || "")}</p>
+      <div class="mission-banner-obj">🎯 <strong>Objectif :</strong> ${escapeHtml(q.objective || "")}</div>
+      <div class="mission-banner-foot">
+        <span class="mission-rewards">${escapeHtml(rewardBits.join(" • "))}</span>
+        <div class="btn-group">
+          <button type="button" class="btn btn-xs btn-emerald" id="btn-quest-accept" ${appState.busy ? "disabled" : ""}>✅ Accepter la quête</button>
+          <button type="button" class="btn btn-xs btn-ghost" id="btn-quest-refuse" ${appState.busy ? "disabled" : ""}>❌ Refuser</button>
+        </div>
+      </div>`;
+    $("btn-quest-accept").addEventListener("click", () => respondToQuest(true));
+    $("btn-quest-refuse").addEventListener("click", () => respondToQuest(false));
+    return;
+  }
+
+  if (mission.status === "opportunity_ready" && q.title) {
+    const statLbl = String(q.check_stat || "wis").toUpperCase();
+    const dc = Number(q.check_dc || 11);
+    const actLbl = q.complete_action_label || "🏆 Accomplir l'objectif";
+    banner.className = "mission-banner opportunity";
+    banner.innerHTML = `
+      <div class="mission-banner-head">
+        <div>
+          <span class="mission-tag opportunity">OPPORTUNITÉ DE COMPLÉTER LA QUÊTE</span>
+          <h4>${escapeHtml(q.icon || "🏆")} ${escapeHtml(q.title)}</h4>
+        </div>
+      </div>
+      <p class="mission-banner-desc">${escapeHtml(q.opportunity_hook || "")}</p>
+      <div class="mission-banner-foot">
+        <span class="muted" style="font-size:12px">🎯 ${escapeHtml(q.objective || "")}</span>
+        <div class="btn-group">
+          <button type="button" class="btn btn-xs btn-primary" id="btn-mission-seize" ${appState.busy ? "disabled" : ""}>${escapeHtml(actLbl)} (${statLbl} DD ${dc})</button>
+          <button type="button" class="btn btn-xs btn-danger-soft" id="btn-mission-fight" ${appState.busy ? "disabled" : ""}>⚔️ Combattre les gardiens</button>
+          <button type="button" class="btn btn-xs btn-ghost" id="btn-mission-defer" ${appState.busy ? "disabled" : ""}>⏳ Différer</button>
+        </div>
+      </div>`;
+    $("btn-mission-seize").addEventListener("click", () => attemptMissionCompletion("seize"));
+    $("btn-mission-fight").addEventListener("click", () => attemptMissionCompletion("fight"));
+    $("btn-mission-defer").addEventListener("click", () => attemptMissionCompletion("defer"));
+    return;
+  }
+
+  banner.classList.add("hidden");
+  banner.innerHTML = "";
+}
+
 function renderDocks(st) {
   const mode = st.meta.mode;
   const combat = st.combat;
 
   $("exploration-dock").classList.toggle("hidden", mode !== "exploration");
   $("combat-dock").classList.toggle("hidden", mode !== "combat" || !combat);
+  $("mission-complete-dock").classList.toggle("hidden", mode !== "mission_complete");
   $("gameover-dock").classList.toggle("hidden", mode !== "gameover");
+  renderMissionBanner(st);
+
+  if (mode === "mission_complete") {
+    const cur = st.mission?.current || {};
+    const q = cur.quest || {};
+    $("mission-complete-title").textContent = `🏆 Mission accomplie — ${q.title || cur.site_name || "Site conquis"}`;
+    $("mission-complete-summary").textContent =
+      cur.completion_summary || "Vous avez mené à bien l'objectif de ce site. Choisissez votre prochaine destination !";
+  }
 
   if (mode === "exploration") {
     // Suggested actions from latest narration
@@ -1152,6 +1314,109 @@ async function startEncounter(enemyKeys) {
   }
 }
 
+async function respondToQuest(accept) {
+  if (!appState.activeGameId || appState.busy) return;
+  try {
+    setLoading(true, accept ? "Acceptation de la quête..." : "Refus de la quête...");
+    const data = await api(`/api/games/${encodeURIComponent(appState.activeGameId)}/mission/respond`, {
+      method: "POST",
+      body: { accept: Boolean(accept) },
+    });
+    appState.state = data.state;
+    showWarning(null);
+    renderGame();
+  } catch (err) {
+    showWarning(err.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function attemptMissionCompletion(approach = "seize") {
+  if (!appState.activeGameId || appState.busy) return;
+  try {
+    const msg =
+      approach === "fight"
+        ? "Engagement contre les gardiens de l'objectif..."
+        : approach === "defer"
+        ? "Report de l'opportunité..."
+        : "Tentative d'accomplissement de la quête...";
+    setLoading(true, msg);
+    const data = await api(`/api/games/${encodeURIComponent(appState.activeGameId)}/mission/complete`, {
+      method: "POST",
+      body: { approach },
+    });
+    appState.state = data.state;
+    showWarning(data.warning || null);
+    renderGame();
+  } catch (err) {
+    showWarning(err.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+function openNextSiteModal() {
+  const sites = appState.state?.mission?.available_sites || [];
+  if (!sites.length) return;
+  const preferred = sites.find((s) => !s.completed && !s.is_current) || sites.find((s) => !s.is_current) || sites[0];
+  appState.selectedNextSiteKey = preferred?.key || null;
+  renderNextSiteGrid();
+  openModal("modal-next-site");
+}
+
+function renderNextSiteGrid() {
+  const sites = appState.state?.mission?.available_sites || [];
+  const grid = $("next-site-grid");
+  if (!grid) return;
+  grid.innerHTML = sites
+    .map((s) => {
+      const selected = s.key === appState.selectedNextSiteKey;
+      const skulls = "💀".repeat(Math.max(1, Math.min(5, Number(s.danger_level || 2))));
+      const statusTag = s.completed
+        ? `<span class="badge" style="color:var(--emerald);border-color:rgba(63,166,116,0.5)">✅ Accompli</span>`
+        : s.is_current
+        ? `<span class="badge">📍 Actuel</span>`
+        : "";
+      return `
+        <div class="choice-card ${selected ? "selected" : ""}" data-site-key="${escapeHtml(s.key)}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px">
+            <h4 style="margin:0">${s.icon || "🏚️"} ${escapeHtml(s.location_name)}</h4>
+            ${statusTag}
+          </div>
+          <p style="color:var(--gold);margin-bottom:3px">${escapeHtml(s.region)} • Danger ${skulls}</p>
+          <p>${escapeHtml(s.description)}</p>
+        </div>`;
+    })
+    .join("");
+  grid.querySelectorAll("[data-site-key]").forEach((card) => {
+    card.addEventListener("click", () => {
+      appState.selectedNextSiteKey = card.dataset.siteKey;
+      renderNextSiteGrid();
+    });
+  });
+}
+
+async function confirmNextSiteExpedition() {
+  if (!appState.activeGameId || !appState.selectedNextSiteKey || appState.busy) return;
+  closeModal("modal-next-site");
+  try {
+    setLoading(true, "Départ en expédition vers le nouveau site...");
+    const data = await api(`/api/games/${encodeURIComponent(appState.activeGameId)}/mission/depart`, {
+      method: "POST",
+      body: { site_key: appState.selectedNextSiteKey },
+    });
+    appState.state = data.state;
+    showWarning(null);
+    renderGame();
+    await refreshGamesList();
+  } catch (err) {
+    showWarning(err.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
 // ------------------------------------------------------------------
 // LLM Helpers & DB Inspector
 // ------------------------------------------------------------------
@@ -1225,6 +1490,7 @@ function syncModelControl(prefix, models, options = {}) {
 }
 
 function formatKeySourceHint(keySource) {
+  if (keySource === "saved") return " (clé mémorisée localement)";
   if (keySource === "env") return " (clé détectée via variable d'env.)";
   if (keySource === "session") return " (clé de session active)";
   return "";
@@ -1277,6 +1543,10 @@ async function fetchProviderModels(prefix, { silent = false, preserveExistingOnK
     if (data.ok && Array.isArray(data.models) && data.models.length > 0) {
       appState.providerModels[provider] = data.models;
       syncModelControl(prefix, data.models);
+      const apiKeyEl = $(`${prefix}-api-key`);
+      if (apiKeyEl && !apiKeyEl.value.trim() && (data.key_source === "saved" || data.key_source === "env")) {
+        apiKeyEl.placeholder = "•••••••• (clé mémorisée — laissez vide pour conserver)";
+      }
       const selectedModel = getModelValue(prefix);
       const replacedHint =
         existingModel && !data.models.includes(existingModel) && selectedModel
@@ -1807,6 +2077,9 @@ function bindStaticEvents() {
   $("btn-new-campaign").addEventListener("click", openNew);
   $("btn-landing-new").addEventListener("click", openNew);
   $("btn-gameover-new").addEventListener("click", openNew);
+  $("btn-mission-new-game").addEventListener("click", openNew);
+  $("btn-mission-next-site").addEventListener("click", openNextSiteModal);
+  $("btn-confirm-next-site").addEventListener("click", confirmNextSiteExpedition);
 
   $("btn-open-map").addEventListener("click", () => openMapModal("world"));
   $("minimap-container").addEventListener("click", () => openMapModal("world"));
@@ -1928,6 +2201,7 @@ function bindStaticEvents() {
       const data = await api("/api/games", { method: "POST", body: payload });
       appState.activeGameId = data.state.meta.id;
       appState.state = data.state;
+      checkLoadedGameLlmStatus(data.llm_status);
       closeModal("modal-new-game");
       $("landing-view").classList.add("hidden");
       $("game-view").classList.remove("hidden");
@@ -1960,6 +2234,7 @@ function bindStaticEvents() {
       },
     });
     appState.state = data.state;
+    checkLoadedGameLlmStatus(data.llm_status);
     renderGame();
     closeModal("modal-llm");
   });

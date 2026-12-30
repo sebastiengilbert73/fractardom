@@ -173,6 +173,27 @@ CREATE TABLE IF NOT EXISTS map_edges (
     FOREIGN KEY (to_id) REFERENCES map_nodes(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS site_missions (
+    id TEXT PRIMARY KEY,
+    site_key TEXT NOT NULL,
+    site_name TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('exploring', 'quest_proposed', 'quest_active', 'opportunity_ready', 'completed')),
+    turns_in_site INTEGER NOT NULL DEFAULT 0,
+    turns_since_event INTEGER NOT NULL DEFAULT 0,
+    turns_until_proposal INTEGER NOT NULL DEFAULT 2,
+    turns_until_opportunity INTEGER NOT NULL DEFAULT 3,
+    proposal_count INTEGER NOT NULL DEFAULT 0,
+    refused_quests_json TEXT NOT NULL DEFAULT '[]',
+    quest_json TEXT NOT NULL DEFAULT '{}',
+    awaiting_guardian_combat INTEGER NOT NULL DEFAULT 0,
+    started_turn INTEGER NOT NULL DEFAULT 0,
+    accepted_turn INTEGER,
+    opportunity_turn INTEGER,
+    completed_turn INTEGER,
+    completion_summary TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_inventory_owner ON inventory_items(owner_id);
 CREATE INDEX IF NOT EXISTS idx_history_turn ON history_log(turn_number);
 """
@@ -390,6 +411,16 @@ class GameDatabase:
                 s = str(val).strip()
                 if s:
                     current[key] = s
+        self.init_environment(current)
+        self.update_meta()
+        return self.get_environment()
+
+    def set_active_quests(self, quests: list[str]) -> dict[str, Any]:
+        """Authoritatively replace active_quests (including clearing to empty list)."""
+        current = self.get_environment()
+        if not current:
+            return {}
+        current["active_quests"] = [str(q).strip() for q in quests if str(q).strip()]
         self.init_environment(current)
         self.update_meta()
         return self.get_environment()
@@ -1337,6 +1368,141 @@ class GameDatabase:
         }
 
     # ------------------------------------------------------------------
+    # Site missions & quest lifecycle
+    # ------------------------------------------------------------------
+    def _deserialize_mission(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["refused_quests"] = _safe_json_loads(d.pop("refused_quests_json", "[]"), [])
+        d["quest"] = _safe_json_loads(d.pop("quest_json", "{}"), {})
+        d["awaiting_guardian_combat"] = bool(d.get("awaiting_guardian_combat", 0))
+        return d
+
+    def create_site_mission(
+        self,
+        *,
+        site_key: str,
+        site_name: str,
+        region: str = "",
+        turns_until_proposal: int = 2,
+        started_turn: int = 0,
+    ) -> dict[str, Any]:
+        mission_id = f"msn_{uuid.uuid4().hex[:8]}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO site_missions (
+                    id, site_key, site_name, region, status,
+                    turns_in_site, turns_since_event, turns_until_proposal, turns_until_opportunity,
+                    proposal_count, refused_quests_json, quest_json, awaiting_guardian_combat,
+                    started_turn
+                ) VALUES (?, ?, ?, ?, 'exploring', 0, 0, ?, 0, 0, '[]', '{}', 0, ?)
+                """,
+                (
+                    mission_id,
+                    site_key,
+                    site_name,
+                    region,
+                    max(1, int(turns_until_proposal)),
+                    int(started_turn),
+                ),
+            )
+            row = conn.execute("SELECT * FROM site_missions WHERE id = ?", (mission_id,)).fetchone()
+        return self._deserialize_mission(row)
+
+    def get_latest_mission(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM site_missions ORDER BY rowid DESC LIMIT 1").fetchone()
+        return self._deserialize_mission(row) if row else None
+
+    def get_active_mission(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM site_missions WHERE status != 'completed' ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+        return self._deserialize_mission(row) if row else None
+
+    def ensure_mission_initialized(self, rng: Any = None) -> dict[str, Any]:
+        """Ensure at least one site mission exists (backfills legacy campaign saves)."""
+        latest = self.get_latest_mission()
+        if latest is not None:
+            return latest
+        from .missions import infer_site_key, roll_proposal_delay
+
+        env = self.get_environment()
+        meta = self.get_meta()
+        loc_name = env.get("location_name", "Les Aqueducs Eventrés de Val-Rouille")
+        region = env.get("region", "Fractardom")
+        site_key = infer_site_key(loc_name, region)
+        return self.create_site_mission(
+            site_key=site_key,
+            site_name=loc_name,
+            region=region,
+            turns_until_proposal=roll_proposal_delay(rng=rng),
+            started_turn=int(meta.get("turn_number", 0)),
+        )
+
+    def update_site_mission(self, mission_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {
+            "site_key",
+            "site_name",
+            "region",
+            "status",
+            "turns_in_site",
+            "turns_since_event",
+            "turns_until_proposal",
+            "turns_until_opportunity",
+            "proposal_count",
+            "awaiting_guardian_combat",
+            "accepted_turn",
+            "opportunity_turn",
+            "completed_turn",
+            "completion_summary",
+        }
+        updates: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k == "refused_quests":
+                updates["refused_quests_json"] = json.dumps(v, ensure_ascii=False)
+            elif k == "quest":
+                updates["quest_json"] = json.dumps(v or {}, ensure_ascii=False)
+            elif k == "awaiting_guardian_combat":
+                updates[k] = 1 if v else 0
+            elif k in allowed:
+                updates[k] = v
+        if not updates:
+            return self.get_latest_mission()
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        values = list(updates.values()) + [mission_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE site_missions SET {set_clause} WHERE id = ?", values)
+            row = conn.execute("SELECT * FROM site_missions WHERE id = ?", (mission_id,)).fetchone()
+        self.update_meta()
+        return self._deserialize_mission(row) if row else None
+
+    def get_completed_missions(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM site_missions WHERE status = 'completed' ORDER BY rowid DESC"
+            ).fetchall()
+        return [self._deserialize_mission(r) for r in rows]
+
+    def get_mission_state(self) -> dict[str, Any]:
+        from .missions import list_site_catalog
+
+        current = self.ensure_mission_initialized()
+        completed = self.get_completed_missions()
+        completed_keys = {m["site_key"] for m in completed}
+        sites = list_site_catalog()
+        for s in sites:
+            s["completed"] = s["key"] in completed_keys
+            s["is_current"] = bool(current and current.get("site_key") == s["key"])
+        return {
+            "current": current,
+            "completed": completed,
+            "completed_count": len(completed),
+            "available_sites": sites,
+        }
+
+    # ------------------------------------------------------------------
     # Composite snapshots & DB inspection
     # ------------------------------------------------------------------
     def get_full_state(self, history_limit: int = 80) -> dict[str, Any]:
@@ -1347,6 +1513,7 @@ class GameDatabase:
             "companions": self.get_companions(only_in_party=True),
             "combat": self.get_active_combat(),
             "map": self.get_map_state(),
+            "mission": self.get_mission_state(),
             "history": self.get_history(limit=history_limit),
         }
 
@@ -1357,6 +1524,7 @@ class GameDatabase:
             "characters",
             "inventory_items",
             "combat_sessions",
+            "site_missions",
             "map_nodes",
             "map_edges",
             "history_log",

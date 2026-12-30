@@ -647,6 +647,11 @@ body {
 }
 
 .warning-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 8px 14px;
   background: rgba(201, 130, 44, 0.18);
   border-bottom: 1px solid rgba(212, 170, 82, 0.5);
@@ -974,6 +979,126 @@ body {
   padding: 16px;
   text-align: center;
   background: #181014;
+}
+
+/* Site Mission Banner & Victory Dock */
+.mission-banner {
+  border-top: 2px solid var(--gold);
+  background: linear-gradient(180deg, rgba(35, 30, 18, 0.96), rgba(18, 19, 27, 0.98));
+  padding: 11px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  animation: fadeIn 0.2s ease;
+}
+
+.mission-banner.opportunity {
+  border-top-color: var(--emerald);
+  background: linear-gradient(180deg, rgba(18, 36, 28, 0.96), rgba(16, 19, 26, 0.98));
+}
+
+.mission-banner-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mission-banner-head h4 {
+  margin: 2px 0 0;
+  font-family: var(--font-serif);
+  font-size: 15px;
+  color: #f6ecd4;
+}
+
+.mission-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--gold-soft);
+  border: 1px solid var(--border-gold);
+  color: var(--gold);
+}
+
+.mission-tag.opportunity {
+  background: var(--emerald-soft);
+  border-color: rgba(63, 166, 116, 0.55);
+  color: #8ee5b8;
+}
+
+.mission-banner-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: #dfd8c7;
+}
+
+.mission-banner-obj {
+  font-size: 12.5px;
+  color: var(--gold);
+}
+
+.mission-banner-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.mission-rewards {
+  font-size: 11.5px;
+  color: #c8d8f0;
+  font-family: var(--font-mono);
+}
+
+.mission-complete-dock {
+  border-top: 2px solid var(--emerald);
+  padding: 18px 16px;
+  text-align: center;
+  background: linear-gradient(180deg, rgba(20, 36, 28, 0.95), #11131b);
+}
+
+.mission-complete-dock h3 {
+  margin: 0 0 6px;
+  font-family: var(--font-serif);
+  color: var(--gold);
+}
+
+.mission-sidebar-card {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 10px;
+  margin-bottom: 10px;
+}
+
+.mission-sidebar-card.proposed {
+  border-color: var(--border-gold);
+  background: rgba(212, 170, 82, 0.08);
+}
+
+.mission-sidebar-card.active {
+  border-color: var(--gold);
+  background: rgba(212, 170, 82, 0.11);
+}
+
+.mission-sidebar-card.ready {
+  border-color: rgba(63, 166, 116, 0.65);
+  background: rgba(63, 166, 116, 0.1);
+}
+
+.mission-sidebar-title {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.9px;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-bottom: 3px;
 }
 
 /* Environment Sidebar */

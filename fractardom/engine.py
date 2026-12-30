@@ -10,8 +10,16 @@ from typing import Any
 
 from .db import DEFAULT_SAVES_DIR, GameDatabase, parse_int, sanitize_game_id
 from .llm import LLMConfig, LLMError, chat_completion, extract_json_object
+from .missions import (
+    get_site_template,
+    pick_quest_for_site,
+    roll_opportunity_delay,
+    roll_proposal_delay,
+    roll_retry_opportunity_delay,
+)
 from .rules import (
     apply_rest,
+    check_level_up,
     resolve_out_of_combat_consumable,
     resolve_out_of_combat_heal_ability,
     resolve_player_combat_turn,
@@ -40,6 +48,7 @@ def create_campaign(
     llm_model: str = "llama3.1",
     llm_base_url: str = "http://localhost:11434",
     saves_dir: Path = DEFAULT_SAVES_DIR,
+    rng: random.Random | None = None,
 ) -> tuple[GameDatabase, dict[str, Any]]:
     """Create a brand new campaign with its own dedicated SQLite database."""
     game_id = sanitize_game_id(title or player_name or "fractardom")
@@ -59,9 +68,18 @@ def create_campaign(
         lore_intro=FRACTARDOM_INTRO_EN,
     )
 
-    # Environment
+    # Environment (quests start empty and are dynamically proposed during site exploration)
     loc = get_location_template(location_key)
-    db.init_environment(loc)
+    loc_env = dict(loc)
+    loc_env["active_quests"] = []
+    db.init_environment(loc_env)
+    db.create_site_mission(
+        site_key=str(loc.get("key") or location_key),
+        site_name=str(loc["location_name"]),
+        region=str(loc.get("region", "Fractardom")),
+        turns_until_proposal=roll_proposal_delay(rng=rng),
+        started_turn=0,
+    )
 
     # Player
     cls = get_class_template(class_key)
@@ -189,12 +207,13 @@ def create_campaign(
     return db, db.get_full_state()
 
 
-def _format_state_for_prompt(db: GameDatabase) -> str:
+def _format_state_for_prompt(db: GameDatabase, mission_directive: str = "") -> str:
     state = db.get_full_state(history_limit=14)
     env = state["environment"]
     player = state["player"]
     companions = state["companions"]
     history = state["history"]
+    mission_info = (state.get("mission") or {}).get("current") or {}
 
     def _fmt_inv(items: list[dict[str, Any]]) -> str:
         if not items:
@@ -227,7 +246,21 @@ def _format_state_for_prompt(db: GameDatabase) -> str:
         f"Issues proches : {', '.join(env.get('nearby_exits', []))}",
         f"Lieux déjà cartographiés : {', '.join(visited_places[:30]) or env.get('location_name')}",
         f"Passages repérés (inexplorés) : {', '.join(rumored_places[:12]) or 'aucun'}",
-        f"Quêtes actives : {' ; '.join(env.get('active_quests', []))}",
+        f"Quêtes actives : {' ; '.join(env.get('active_quests', [])) or 'aucune quête acceptée pour l instant'}",
+        "",
+        "=== MISSION DU SITE ===",
+        f"Site exploré : {mission_info.get('site_name', env.get('location_name'))} | Statut : {mission_info.get('status', 'exploring')}",
+    ]
+    quest_data = mission_info.get("quest") or {}
+    if quest_data.get("title"):
+        lines.append(
+            f"Quête du site : {quest_data.get('title')} — Objectif : {quest_data.get('objective', '')}"
+        )
+    if mission_directive:
+        lines.append("")
+        lines.append("=== DIRECTIVE NARRATIVE OBLIGATOIRE CE TOUR ===")
+        lines.append(mission_directive)
+    lines.extend([
         "",
         "=== JOUEUR ===",
         f"{player['name']} ({player['char_class']} Niv.{player['level']}) | PV: {player['hp']}/{player['max_hp']} | CA: {player['ac']} | Or: {player['gold']} po",
@@ -237,7 +270,7 @@ def _format_state_for_prompt(db: GameDatabase) -> str:
         f"Inventaire: {_fmt_inv(player['inventory'])}",
         "",
         "=== COMPAGNONS ===",
-    ]
+    ])
     if companions:
         for c in companions:
             status = "Vivant" if c["is_alive"] else "Inconscient"
@@ -455,6 +488,7 @@ def _offline_exploration_response(
     db: GameDatabase,
     player_input: str,
     rng: random.Random | None = None,
+    mission_event: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deterministic interactive GM fallback when running in offline mode or when LLM is unreachable."""
     r = rng or random
@@ -463,6 +497,63 @@ def _offline_exploration_response(
     companions = db.get_companions(only_in_party=True)
     loc_name = env.get("location_name", "Fractardom")
     danger = int(env.get("danger_level", 2))
+
+    # If a major site mission milestone triggered this turn, weave it directly into the narration
+    if mission_event and mission_event.get("type") == "quest_proposed":
+        q = mission_event["quest"]
+        comp_speech = (
+            [
+                {
+                    "name": companions[0]["name"],
+                    "line": f"« {q['title']}… voilà enfin un véritable objectif pour cette expédition. Acceptez-vous cette mission ? »",
+                }
+            ]
+            if companions
+            else []
+        )
+        return {
+            "narration": (
+                f"Alors que vous poursuivez l'exploration de **{loc_name}**, une rencontre inattendue "
+                f"interrompt votre progression ({q['giver']}).\n\n"
+                f"{q['proposal_hook']}\n\n"
+                f"**Quête proposée — {q['icon']} {q['title']}** : {q['objective']}"
+            ),
+            "companion_speech": comp_speech,
+            "environment_updates": {},
+            "state_changes": {},
+            "start_combat": None,
+            "suggested_actions": [
+                "Accepter la quête proposée",
+                "Refuser cette quête et poursuivre l'exploration",
+            ],
+        }
+
+    if mission_event and mission_event.get("type") == "opportunity_ready":
+        q = mission_event["quest"]
+        comp_speech = (
+            [
+                {
+                    "name": companions[0]["name"],
+                    "line": "« C'est maintenant ou jamais ! L'objectif est juste devant nous ! »",
+                }
+            ]
+            if companions
+            else []
+        )
+        return {
+            "narration": (
+                f"Vos efforts dans **{loc_name}** portent enfin leurs fruits ! {q['opportunity_hook']}\n\n"
+                f"**Opportunité de compléter la quête — {q['icon']} {q['title']}** : "
+                f"vous pouvez désormais tenter d'accomplir l'objectif et conclure la mission sur ce site."
+            ),
+            "companion_speech": comp_speech,
+            "environment_updates": {},
+            "state_changes": {},
+            "start_combat": None,
+            "suggested_actions": [
+                "Inspecter les abords avant de tenter l'objectif",
+            ],
+        }
 
     # Detect combat intent or patrol
     combat_keywords = (
@@ -634,7 +725,7 @@ def _apply_exploration_effects(
         clean_env = {
             k: v
             for k, v in env_upd.items()
-            if k != "direction" and v is not None and v != ""
+            if k not in ("direction", "active_quests") and v is not None and v != ""
         }
         if clean_env:
             updated_env = db.update_environment(clean_env)
@@ -877,6 +968,159 @@ def _salvage_narration_from_broken_json(raw: str) -> str | None:
         return m.group(1).replace('\\n', '\n').replace('\\"', '"').strip()
 
 
+_ACCEPT_QUEST_RE = re.compile(
+    r"\b(?:j['’]accepte|accepter\s+la\s+qu[êe]te|accept(?:e|er)?\s+(?:cette\s+|la\s+)?(?:qu[êe]te|mission)|accept\s+(?:the\s+)?quest)\b",
+    re.IGNORECASE,
+)
+_REFUSE_QUEST_RE = re.compile(
+    r"\b(?:je\s+refuse|refuser\s+(?:cette\s+|la\s+)?(?:qu[êe]te|mission)|je\s+d[ée]cline|d[ée]cliner|decline\s+(?:the\s+)?quest|refuse\s+(?:the\s+)?quest)\b",
+    re.IGNORECASE,
+)
+
+
+def _advance_mission_on_exploration_turn(
+    db: GameDatabase,
+    turn_number: int,
+    player_input: str,
+    rng: random.Random | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Advance the site mission state machine for an exploration turn.
+
+    Returns (mission_event_or_None, narrative_directive_for_llm).
+    """
+    mission = db.ensure_mission_initialized(rng=rng)
+    status = mission.get("status", "exploring")
+
+    if status == "quest_proposed":
+        # Allow explicit natural-language accept/refuse in addition to the UI buttons
+        if _ACCEPT_QUEST_RE.search(player_input):
+            quest = mission.get("quest") or {}
+            opp_delay = roll_opportunity_delay(rng=rng)
+            db.update_site_mission(
+                mission["id"],
+                status="quest_active",
+                turns_since_event=0,
+                turns_until_opportunity=opp_delay,
+                accepted_turn=turn_number,
+            )
+            if quest.get("title"):
+                db.set_active_quests([f"{quest.get('icon', '📜')} {quest['title']} — {quest.get('objective', '')}"])
+            directive = (
+                f"Le joueur vient d'ACCEPTER la quête « {quest.get('title', '')} » "
+                f"(Objectif : {quest.get('objective', '')}). "
+                f"Décris la réaction enthousiaste du commanditaire ou des compagnons et le début de la recherche sur le site."
+            )
+            return {"type": "quest_accepted", "quest": quest}, directive
+
+        if _REFUSE_QUEST_RE.search(player_input):
+            quest = mission.get("quest") or {}
+            refused = list(mission.get("refused_quests") or [])
+            if quest.get("key") and quest["key"] not in refused:
+                refused.append(quest["key"])
+            next_delay = roll_proposal_delay(rng=rng)
+            db.update_site_mission(
+                mission["id"],
+                status="exploring",
+                quest={},
+                refused_quests=refused,
+                turns_since_event=0,
+                turns_until_proposal=next_delay,
+            )
+            db.set_active_quests([])
+            directive = (
+                f"Le joueur vient de REFUSER la quête « {quest.get('title', '')} ». "
+                f"Décris brièvement le refus et laisse le groupe poursuivre son exploration libre du site."
+            )
+            return {"type": "quest_refused", "quest": quest}, directive
+
+        quest = mission.get("quest") or {}
+        directive = (
+            f"La quête « {quest.get('title', '')} » est toujours proposée au joueur et attend sa réponse "
+            f"(accepter ou refuser). Rappelle-lui brièvement son choix sans forcer sa décision."
+        )
+        return None, directive
+
+    if status == "exploring":
+        turns_in_site = int(mission.get("turns_in_site", 0)) + 1
+        turns_since = int(mission.get("turns_since_event", 0)) + 1
+        target = max(1, int(mission.get("turns_until_proposal", 2)))
+        if turns_since >= target:
+            chosen = pick_quest_for_site(
+                mission["site_key"],
+                mission.get("refused_quests") or [],
+                site_name=mission.get("site_name", ""),
+                rng=rng,
+            )
+            db.update_site_mission(
+                mission["id"],
+                status="quest_proposed",
+                turns_in_site=turns_in_site,
+                turns_since_event=0,
+                proposal_count=int(mission.get("proposal_count", 0)) + 1,
+                quest=chosen,
+            )
+            directive = (
+                f"PROPOSITION DE QUÊTE OBLIGATOIRE CE TOUR : "
+                f"À la fin de la scène, introduis naturellement {chosen['giver']} qui propose la quête "
+                f"« {chosen['title']} ». Accroche : {chosen['proposal_hook']} "
+                f"Objectif : {chosen['objective']} "
+                f"Termine en demandant au joueur s'il accepte ou refuse cette quête (ne déclenche PAS de combat ce tour)."
+            )
+            return {"type": "quest_proposed", "quest": chosen}, directive
+
+        db.update_site_mission(
+            mission["id"],
+            turns_in_site=turns_in_site,
+            turns_since_event=turns_since,
+        )
+        return None, ""
+
+    if status == "quest_active":
+        turns_in_site = int(mission.get("turns_in_site", 0)) + 1
+        turns_since = int(mission.get("turns_since_event", 0)) + 1
+        target = max(1, int(mission.get("turns_until_opportunity", 3)))
+        quest = mission.get("quest") or {}
+        if turns_since >= target:
+            db.update_site_mission(
+                mission["id"],
+                status="opportunity_ready",
+                turns_in_site=turns_in_site,
+                turns_since_event=0,
+                opportunity_turn=turn_number,
+            )
+            directive = (
+                f"OPPORTUNITÉ DÉCISIVE DE COMPLÉTER LA QUÊTE CE TOUR : "
+                f"Pour la quête « {quest.get('title', '')} » (Objectif : {quest.get('objective', '')}), "
+                f"le joueur atteint enfin l'opportunité de conclure la mission ! "
+                f"Situation : {quest.get('opportunity_hook', '')} "
+                f"Décris cette découverte de manière dramatique et laisse le joueur saisir l'opportunité (ne déclenche PAS de combat automatique)."
+            )
+            return {"type": "opportunity_ready", "quest": quest}, directive
+
+        db.update_site_mission(
+            mission["id"],
+            turns_in_site=turns_in_site,
+            turns_since_event=turns_since,
+        )
+        directive = (
+            f"Le groupe poursuit la quête « {quest.get('title', '')} » (Objectif : {quest.get('objective', '')}). "
+            f"Fais progresser la piste avec des indices ou découvertes intermédiaires, sans conclure définitivement la quête ce tour."
+        )
+        return None, directive
+
+    if status == "opportunity_ready":
+        turns_in_site = int(mission.get("turns_in_site", 0)) + 1
+        db.update_site_mission(mission["id"], turns_in_site=turns_in_site)
+        quest = mission.get("quest") or {}
+        directive = (
+            f"L'opportunité de compléter la quête « {quest.get('title', '')} » est toujours immédiatement "
+            f"à portée du joueur ({quest.get('opportunity_hook', '')}). Rappelle-lui qu'il peut accomplir l'objectif maintenant."
+        )
+        return None, directive
+
+    return None, ""
+
+
 def process_exploration_turn(
     db: GameDatabase,
     player_input: str,
@@ -889,6 +1133,8 @@ def process_exploration_turn(
     meta = db.get_meta()
     if meta.get("mode") == "gameover":
         raise ValueError("Cette partie est terminée (héros tombé au combat).")
+    if meta.get("mode") == "mission_complete":
+        raise ValueError("La mission sur ce site est accomplie : choisissez un nouveau site à explorer.")
 
     player = db.get_player()
     turn_number = db.increment_turn()
@@ -899,13 +1145,20 @@ def process_exploration_turn(
         content=player_input.strip(),
     )
 
+    # Advance deterministic site mission state machine before narration
+    mission_event, mission_directive = _advance_mission_on_exploration_turn(
+        db, turn_number, player_input.strip(), rng=rng
+    )
+
     warning: str | None = None
     lang = meta.get("language", "fr")
 
     if llm_config.provider == "offline":
-        gm_data = _offline_exploration_response(db, player_input, rng=rng)
+        gm_data = _offline_exploration_response(
+            db, player_input, rng=rng, mission_event=mission_event
+        )
     else:
-        state_context = _format_state_for_prompt(db)
+        state_context = _format_state_for_prompt(db, mission_directive=mission_directive)
         user_prompt = (
             f"{state_context}\n\n"
             f"=== ACTION DU JOUEUR (Tour {turn_number}) ===\n"
@@ -940,7 +1193,13 @@ def process_exploration_turn(
                 }
         except LLMError as exc:
             warning = f"LLM indisponible ({exc}) — tour géré par le chroniqueur de secours."
-            gm_data = _offline_exploration_response(db, player_input, rng=rng)
+            gm_data = _offline_exploration_response(
+                db, player_input, rng=rng, mission_event=mission_event
+            )
+
+    # Avoid preempting a quest proposal or completion opportunity with a random LLM ambush on the exact same turn
+    if mission_event and mission_event.get("type") in ("quest_proposed", "opportunity_ready"):
+        gm_data["start_combat"] = None
 
     # Apply bounded mechanical effects (never allow a malformed optional field to drop the narration)
     try:
@@ -975,6 +1234,49 @@ def process_exploration_turn(
                     actor_name=str(speech["name"]),
                     content=str(speech["line"]),
                 )
+
+    # Log structured mission milestones clearly in the chronicle
+    if mission_event:
+        mtype = mission_event.get("type")
+        q = mission_event.get("quest") or {}
+        if mtype == "quest_proposed":
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="system",
+                actor_name="Quête Proposée",
+                content=(
+                    f"{q.get('icon', '📜')} **Nouvelle quête proposée — {q.get('title', '')}** : "
+                    f"{q.get('objective', '')} (Acceptez ou refusez via le panneau de mission)."
+                ),
+                mechanical_data={"mission_event": "quest_proposed", "quest_key": q.get("key")},
+            )
+        elif mtype == "opportunity_ready":
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="system",
+                actor_name="Opportunité de Mission",
+                content=(
+                    f"✨ **Opportunité de compléter la quête — {q.get('title', '')}** : "
+                    f"{q.get('opportunity_hook', '')}"
+                ),
+                mechanical_data={"mission_event": "opportunity_ready", "quest_key": q.get("key")},
+            )
+        elif mtype == "quest_accepted":
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="system",
+                actor_name="Quête Acceptée",
+                content=f"✅ **Quête acceptée — {q.get('title', '')}** : {q.get('objective', '')}",
+                mechanical_data={"mission_event": "quest_accepted", "quest_key": q.get("key")},
+            )
+        elif mtype == "quest_refused":
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="system",
+                actor_name="Quête Refusée",
+                content=f"❌ Vous refusez la quête « {q.get('title', '')} ». Une autre quête vous sera proposée plus tard.",
+                mechanical_data={"mission_event": "quest_refused", "quest_key": q.get("key")},
+            )
 
     # Trigger fixed-rule combat if requested by GM
     combat_trigger = gm_data.get("start_combat")
@@ -1015,7 +1317,452 @@ def process_exploration_turn(
                     content=narration,
                 )
 
-    return {"state": db.get_full_state(), "warning": warning}
+    return {"state": db.get_full_state(), "warning": warning, "mission_event": mission_event}
+
+
+def _complete_site_mission(
+    db: GameDatabase,
+    mission: dict[str, Any],
+    turn_number: int,
+    llm_config: LLMConfig,
+    resolution_note: str = "",
+    rng: random.Random | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Finalize a site's quest objective, grant D&D rewards, and mark the site mission complete."""
+    quest = mission.get("quest") or {}
+    reward_xp = int(quest.get("reward_xp", 180))
+    reward_gold = int(quest.get("reward_gold", 45))
+    reward_item_spec = quest.get("reward_item")
+
+    player = db.get_player()
+    companions = db.get_companions(only_in_party=True)
+    level_ups: list[dict[str, Any]] = []
+    added_item_name = ""
+
+    if player:
+        db.update_character(
+            player["id"],
+            xp=int(player["xp"]) + reward_xp,
+            gold=int(player["gold"]) + reward_gold,
+        )
+        lu = check_level_up(db, player["id"])
+        if lu:
+            level_ups.append(lu)
+        if isinstance(reward_item_spec, dict) and reward_item_spec.get("name"):
+            added = db.add_item(player["id"], dict(reward_item_spec))
+            added_item_name = added["name"]
+
+    for comp in companions:
+        if comp.get("is_alive"):
+            db.update_character(
+                comp["id"],
+                xp=int(comp["xp"]) + reward_xp,
+                loyalty=min(100, int(comp["loyalty"]) + 5),
+            )
+            lu = check_level_up(db, comp["id"])
+            if lu:
+                level_ups.append(lu)
+
+    reward_bits = [f"+{reward_xp} XP", f"+{reward_gold} po"]
+    if added_item_name:
+        reward_bits.append(f"Objet : {added_item_name}")
+    reward_summary = " • ".join(reward_bits)
+    completion_summary = (
+        f"Mission accomplie à {mission.get('site_name')} : {quest.get('title', 'Objectif du site')} "
+        f"({reward_summary})."
+    )
+
+    db.update_site_mission(
+        mission["id"],
+        status="completed",
+        awaiting_guardian_combat=False,
+        completed_turn=turn_number,
+        completion_summary=completion_summary,
+    )
+    db.set_active_quests([])
+    db.update_meta(mode="mission_complete")
+
+    # Narrate victorious mission conclusion
+    meta = db.get_meta()
+    lang = meta.get("language", "fr")
+    warning: str | None = None
+    fallback_epilogue = (
+        f"Sous le ciel tourmenté de **{mission.get('site_name')}**, vous parvenez enfin au terme de "
+        f"votre quête : **{quest.get('title', 'Objectif accompli')}** ! "
+        f"{resolution_note + ' ' if resolution_note else ''}"
+        f"Votre groupe reprend son souffle parmi les ruines conquises — cette expédition est désormais "
+        f"inscrite dans les chroniques de Fractardom, et de nouveaux sites vous attendent au-delà des marches."
+    )
+    if llm_config.provider == "offline":
+        epilogue = fallback_epilogue
+    else:
+        try:
+            sys_p = (
+                "Write a vivid, triumphant 2-paragraph dark-fantasy epilogue in English."
+                if lang == "en"
+                else "Écris un épilogue triomphant et immersif (2 paragraphes courts) en français sombre style Donjons et Dragons. Ne renvoie PAS de JSON."
+            )
+            usr_p = (
+                f"Site : {mission.get('site_name')} ({mission.get('region')})\n"
+                f"Quête accomplie : {quest.get('title')} — {quest.get('objective')}\n"
+                f"Résolution : {resolution_note or 'Objectif sécurisé avec brio.'}\n"
+                f"Récompenses : {reward_summary}\n"
+                f"Décris la réussite finale de la mission et la satisfaction du groupe."
+            )
+            epilogue = chat_completion(
+                llm_config,
+                system_prompt=sys_p,
+                user_prompt=usr_p,
+                expect_json=False,
+            ).strip() or fallback_epilogue
+        except LLMError as exc:
+            warning = f"LLM indisponible ({exc}) — épilogue généré par le chroniqueur de secours."
+            epilogue = fallback_epilogue
+
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="narration",
+        actor_name="Maître du Jeu",
+        content=epilogue,
+    )
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="system",
+        actor_name="Mission Accomplie",
+        content=f"🏆 **{completion_summary}**",
+        mechanical_data={
+            "mission_event": "mission_completed",
+            "quest_key": quest.get("key"),
+            "reward_xp": reward_xp,
+            "reward_gold": reward_gold,
+            "reward_item": added_item_name,
+            "level_ups": level_ups,
+        },
+    )
+    if level_ups:
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="system",
+            actor_name="Montée de Niveau",
+            content="\n".join(_format_level_up_line(lu) for lu in level_ups),
+            mechanical_data={"level_ups": level_ups},
+        )
+
+    return {
+        "completed": True,
+        "quest_title": quest.get("title", ""),
+        "reward_xp": reward_xp,
+        "reward_gold": reward_gold,
+        "reward_item": added_item_name,
+        "level_ups": level_ups,
+        "summary": completion_summary,
+    }, warning
+
+
+def respond_to_quest_proposal(
+    db: GameDatabase,
+    *,
+    accept: bool,
+    llm_config: LLMConfig,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Accept or refuse the currently proposed site quest."""
+    if db.get_active_combat():
+        raise ValueError("Impossible de répondre à une quête pendant un combat.")
+    mission = db.ensure_mission_initialized(rng=rng)
+    if mission.get("status") != "quest_proposed":
+        raise ValueError("Aucune proposition de quête n'est actuellement en attente.")
+
+    quest = mission.get("quest") or {}
+    turn_number = int(db.get_meta().get("turn_number", 0))
+
+    if accept:
+        opp_delay = roll_opportunity_delay(rng=rng)
+        db.update_site_mission(
+            mission["id"],
+            status="quest_active",
+            turns_since_event=0,
+            turns_until_opportunity=opp_delay,
+            accepted_turn=turn_number,
+        )
+        db.set_active_quests([f"{quest.get('icon', '📜')} {quest.get('title', '')} — {quest.get('objective', '')}"])
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="system",
+            actor_name="Quête Acceptée",
+            content=(
+                f"✅ **Quête acceptée — {quest.get('icon', '📜')} {quest.get('title', '')}** : "
+                f"{quest.get('objective', '')}\n"
+                f"Poursuivez votre exploration du site pour déceler une opportunité de compléter la mission."
+            ),
+            mechanical_data={
+                "mission_event": "quest_accepted",
+                "quest_key": quest.get("key"),
+            },
+        )
+        decision = "accepted"
+    else:
+        refused = list(mission.get("refused_quests") or [])
+        if quest.get("key") and quest["key"] not in refused:
+            refused.append(quest["key"])
+        next_delay = roll_proposal_delay(rng=rng)
+        db.update_site_mission(
+            mission["id"],
+            status="exploring",
+            quest={},
+            refused_quests=refused,
+            turns_since_event=0,
+            turns_until_proposal=next_delay,
+        )
+        db.set_active_quests([])
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="system",
+            actor_name="Quête Refusée",
+            content=(
+                f"❌ Vous déclinez la quête « **{quest.get('title', '')}** ». "
+                f"Vous reprenez l'exploration libre — une autre quête vous sera proposée plus tard."
+            ),
+            mechanical_data={
+                "mission_event": "quest_refused",
+                "quest_key": quest.get("key"),
+            },
+        )
+        decision = "refused"
+
+    return {"state": db.get_full_state(), "decision": decision}
+
+
+def attempt_quest_completion(
+    db: GameDatabase,
+    *,
+    approach: str = "seize",
+    llm_config: LLMConfig,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Resolve a ready quest completion opportunity ('seize', 'fight', or 'defer')."""
+    if db.get_active_combat():
+        raise ValueError("Un combat est déjà en cours.")
+    mission = db.ensure_mission_initialized(rng=rng)
+    if mission.get("status") != "opportunity_ready":
+        raise ValueError("Aucune opportunité de complétion de quête n'est disponible pour le moment.")
+
+    quest = mission.get("quest") or {}
+    clean_approach = (approach or "seize").lower().strip()
+
+    if clean_approach == "defer":
+        retry_delay = roll_retry_opportunity_delay(rng=rng)
+        turn_number = int(db.get_meta().get("turn_number", 0))
+        db.update_site_mission(
+            mission["id"],
+            status="quest_active",
+            turns_since_event=0,
+            turns_until_opportunity=retry_delay,
+        )
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="system",
+            actor_name="Mission Reportée",
+            content=(
+                f"⏳ Vous choisissez de ne pas agir tout de suite pour « {quest.get('title', '')} ». "
+                f"Une nouvelle opportunité se présentera au fil de votre exploration."
+            ),
+            mechanical_data={"mission_event": "opportunity_deferred"},
+        )
+        return {"state": db.get_full_state(), "outcome": "deferred", "warning": None}
+
+    turn_number = db.increment_turn()
+    player = db.get_player()
+    companions = [c for c in db.get_companions(only_in_party=True) if c.get("is_alive")]
+    warning: str | None = None
+
+    def _launch_guardian_combat(reason_text: str) -> dict[str, Any]:
+        nonlocal warning
+        enemies = list(quest.get("guardian_enemies") or ["orc_marauder"])
+        db.update_site_mission(mission["id"], awaiting_guardian_combat=True)
+        started = start_combat(db, enemies, turn_number=turn_number, rng=rng)
+        init_str = " → ".join(
+            f"{e['name']} ({e['initiative']})" for e in started["initiative_order"]
+        )
+        enemy_names = ", ".join(e["name"] for e in started["enemies"])
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="combat_mechanics",
+            actor_name="Gardien de Mission",
+            content=(
+                f"⚔️ {reason_text} ({enemy_names}) ! "
+                f"Vainquez-les pour accomplir la quête « {quest.get('title', '')} » ! Initiative : {init_str}"
+            ),
+            mechanical_data={
+                "initiative_order": started["initiative_order"],
+                "events": started["events"],
+                "status": started["status"],
+                "mission_guardian": True,
+            },
+        )
+        if started["events"]:
+            narr, warn2 = narrate_combat_events(
+                db,
+                started["events"],
+                started["status"],
+                started["rewards"],
+                llm_config,
+                rng=rng,
+            )
+            warning = warning or warn2
+        else:
+            narr = (
+                f"{reason_text} **{enemy_names}** surgit devant l'objectif de « {quest.get('title', '')} » — "
+                f"éliminez cette dernière menace pour mener la mission à bien !"
+            )
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="combat_narration",
+            actor_name="Maître du Jeu",
+            content=narr,
+        )
+        return {"state": db.get_full_state(), "outcome": "guardian_combat", "warning": warning}
+
+    if clean_approach == "fight":
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="player_action",
+            actor_name=player["name"] if player else "Joueur",
+            content=f"J'engage le combat contre les gardiens pour accomplir « {quest.get('title', '')} ».",
+        )
+        return _launch_guardian_combat("Vous lancez l'assaut final pour sécuriser l'objectif")
+
+    # Default: "seize" -> D&D skill check (with companion proficiency aid); success completes mission, failure triggers guardian combat
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="player_action",
+        actor_name=player["name"] if player else "Joueur",
+        content=f"{quest.get('complete_action_label', 'Accomplir la quête')} — {quest.get('title', '')}",
+    )
+    stat = str(quest.get("check_stat") or "wis")
+    dc = int(quest.get("check_dc", 11))
+    assert player is not None
+    check = resolve_skill_check(player, stat, dc, proficient=bool(companions), rng=rng)
+    outcome_lbl = "RÉUSSITE" if check["success"] else "ÉCHEC"
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="system",
+        actor_name="Test de Mission",
+        content=(
+            f"🎲 Test de {check['stat']} ({quest.get('title', 'Objectif')}) : "
+            f"1d20({check['d20']}) {check['modifier']:+d} = {check['total']} vs DD {check['dc']} → {outcome_lbl}"
+        ),
+        mechanical_data=check,
+    )
+
+    if check["success"]:
+        comp_res, warn = _complete_site_mission(
+            db,
+            mission,
+            turn_number,
+            llm_config,
+            resolution_note=f"Test de {check['stat']} réussi ({check['total']} vs DD {check['dc']}).",
+            rng=rng,
+        )
+        return {
+            "state": db.get_full_state(),
+            "outcome": "completed",
+            "skill_check": check,
+            "mission_result": comp_res,
+            "warning": warn,
+        }
+
+    # Check failed -> alert guardian(s); defeating them immediately finishes the mission!
+    res = _launch_guardian_combat(
+        f"Votre tentative ({check['total']} vs DD {check['dc']}) alerte les gardiens de l'objectif"
+    )
+    res["skill_check"] = check
+    return res
+
+
+def depart_for_new_site(
+    db: GameDatabase,
+    *,
+    site_key: str,
+    llm_config: LLMConfig,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Start a fresh site exploration mission on another Fractardom site, keeping hero/companions/loot."""
+    if db.get_active_combat():
+        raise ValueError("Terminez le combat avant de partir vers un autre site.")
+    meta = db.get_meta()
+    if meta.get("mode") == "gameover":
+        raise ValueError("Votre héros est tombé au combat.")
+
+    site = get_site_template(site_key)
+    prev_env = db.get_environment()
+    next_day = int(prev_env.get("day_number", 1)) + 1
+    turn_number = db.increment_turn()
+
+    # Fresh day of travel: restore daily ability uses and update environment to the new site
+    db.reset_party_ability_uses()
+    new_env = {
+        "region": site["region"],
+        "location_name": site["location_name"],
+        "location_description": site["location_description"],
+        "weather": site["weather"],
+        "time_of_day": site["time_of_day"],
+        "day_number": next_day,
+        "danger_level": int(site.get("danger_level", 2)),
+        "active_quests": [],
+        "world_flags": prev_env.get("world_flags", {}),
+        "nearby_exits": site.get("nearby_exits", []),
+        "notable_features": site.get("notable_features", []),
+    }
+    db.init_environment(new_env)
+    db.record_map_location(
+        name=site["location_name"],
+        region=site["region"],
+        description=site["location_description"],
+        danger_level=int(site.get("danger_level", 2)),
+        turn_number=turn_number,
+        previous_location_name=prev_env.get("location_name", ""),
+        nearby_exits=site.get("nearby_exits", []),
+    )
+    db.create_site_mission(
+        site_key=site["key"],
+        site_name=site["location_name"],
+        region=site["region"],
+        turns_until_proposal=roll_proposal_delay(rng=rng),
+        started_turn=turn_number,
+    )
+    db.update_meta(mode="exploration")
+
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="system",
+        actor_name="Nouvelle Expédition",
+        content=(
+            f"🗺️ **Jour {next_day} — Arrivée à {site['location_name']}** ({site['region']}). "
+            f"Toutes vos capacités journalières ont été rechargées durant le voyage. "
+            f"Explorez les lieux pour découvrir un nouvel objectif de mission."
+        ),
+        mechanical_data={"mission_event": "site_started", "site_key": site["key"]},
+    )
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="narration",
+        actor_name="Maître du Jeu",
+        content=(
+            f"Après une marche éprouvante à travers les terres fracturées, votre groupe atteint "
+            f"**{site['location_name']}** ({site['region']}).\n\n"
+            f"{site['location_description']}\n\n"
+            f"Par où commencez-vous votre exploration ?"
+        ),
+        mechanical_data={
+            "suggested_actions": [
+                f"Examiner les abords de {site['location_name']}",
+                f"Avancer vers {site['nearby_exits'][0]}" if site.get("nearby_exits") else "Avancer dans les ruines",
+                "Consulter vos compagnons sur les dangers du lieu",
+            ]
+        },
+    )
+    return {"state": db.get_full_state()}
 
 
 def _format_level_up_line(lu: dict[str, Any]) -> str:
@@ -1106,9 +1853,43 @@ def process_combat_turn(
             mechanical_data={"level_ups": rewards.get("level_ups", []) if rewards else []},
         )
 
+    # Check if this combat was guarding the site's mission objective
+    mission_result: dict[str, Any] | None = None
+    active_mission = db.get_active_mission()
+    if active_mission and active_mission.get("awaiting_guardian_combat"):
+        if status == "victory":
+            mission_result, m_warn = _complete_site_mission(
+                db,
+                active_mission,
+                turn_number,
+                llm_config,
+                resolution_note="Les gardiens de l'objectif ont été vaincus au combat.",
+                rng=rng,
+            )
+            warning = warning or m_warn
+        elif status == "fled":
+            db.update_site_mission(
+                active_mission["id"],
+                status="quest_active",
+                awaiting_guardian_combat=False,
+                turns_since_event=0,
+                turns_until_opportunity=roll_retry_opportunity_delay(rng=rng),
+            )
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="system",
+                actor_name="Repli Tactique",
+                content=(
+                    "🏃 Vous battez en retraite face aux gardiens de l'objectif. "
+                    "Une nouvelle opportunité d'accomplir la quête se présentera plus tard."
+                ),
+                mechanical_data={"mission_event": "guardian_fled"},
+            )
+
     return {
         "state": db.get_full_state(),
         "combat_result": result,
+        "mission_result": mission_result,
         "warning": warning,
     }
 
