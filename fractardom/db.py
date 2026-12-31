@@ -1486,9 +1486,14 @@ class GameDatabase:
         return [self._deserialize_mission(r) for r in rows]
 
     def get_mission_state(self) -> dict[str, Any]:
-        from .missions import list_site_catalog
+        from .missions import get_trial_for_quest, list_site_catalog, sanitize_trial_for_client
 
         current = self.ensure_mission_initialized()
+        if current and isinstance(current.get("quest"), dict) and current["quest"].get("title"):
+            q_copy = dict(current["quest"])
+            raw_trial = q_copy.get("trial") or get_trial_for_quest(q_copy)
+            q_copy["trial"] = sanitize_trial_for_client(raw_trial)
+            current = {**current, "quest": q_copy}
         completed = self.get_completed_missions()
         completed_keys = {m["site_key"] for m in completed}
         sites = list_site_catalog()

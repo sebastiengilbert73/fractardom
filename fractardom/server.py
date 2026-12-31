@@ -569,9 +569,15 @@ class FractardomRequestHandler(BaseHTTPRequestHandler):
                         return
 
                     if subroute == "mission/complete":
-                        approach = str(body.get("approach") or "seize")
+                        approach = str(body.get("approach") or "trial")
+                        choice_key = str(body.get("choice_key") or "")
                         cfg = self._build_llm_config(meta, body.get("llm"))
-                        res = attempt_quest_completion(db, approach=approach, llm_config=cfg)
+                        res = attempt_quest_completion(
+                            db,
+                            approach=approach,
+                            choice_key=choice_key,
+                            llm_config=cfg,
+                        )
                         self._send_json(HTTPStatus.OK, res)
                         return
 

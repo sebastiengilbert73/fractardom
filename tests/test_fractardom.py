@@ -874,10 +874,11 @@ class TestFractardomCore(unittest.TestCase):
         )
         cfg = LLMConfig(provider="offline")
 
-        # 1. Starts in 'exploring' with random proposal delay in [2, 4] and no forced active quest
+        # 1. Starts in 'exploring' with random proposal delay in [5, 10] and no forced active quest
         m0 = state["mission"]["current"]
         self.assertEqual(m0["status"], "exploring")
-        self.assertIn(m0["turns_until_proposal"], (2, 3, 4))
+        self.assertGreaterEqual(m0["turns_until_proposal"], 5)
+        self.assertLessEqual(m0["turns_until_proposal"], 10)
         self.assertEqual(state["environment"]["active_quests"], [])
 
         # 2. Explore turns until first quest is proposed
@@ -894,14 +895,15 @@ class TestFractardomCore(unittest.TestCase):
 
         q1_key = last_res["state"]["mission"]["current"]["quest"]["key"]  # type: ignore[index]
 
-        # 3. Refuse first quest -> returns to 'exploring' with a new random delay, then proposes a DIFFERENT quest
+        # 3. Refuse first quest -> returns to 'exploring' with a new random delay in [5, 10], then proposes a DIFFERENT quest
         ref1 = respond_to_quest_proposal(db, accept=False, llm_config=cfg, rng=rng)
         self.assertEqual(ref1["decision"], "refused")
         m_after_ref1 = ref1["state"]["mission"]["current"]
         self.assertEqual(m_after_ref1["status"], "exploring")
         self.assertIn(q1_key, m_after_ref1["refused_quests"])
         delay2 = m_after_ref1["turns_until_proposal"]
-        self.assertIn(delay2, (2, 3, 4))
+        self.assertGreaterEqual(delay2, 5)
+        self.assertLessEqual(delay2, 10)
 
         for _ in range(delay2):
             last_res = process_exploration_turn(db, "Je continue à explorer les décombres.", cfg, rng=rng)
@@ -920,16 +922,17 @@ class TestFractardomCore(unittest.TestCase):
         q3 = m_prop3["quest"]
         self.assertNotIn(q3["key"], (q1_key, q2_key))
 
-        # 5. Accept third quest -> enters 'quest_active' with random opportunity delay in [2, 5]
+        # 5. Accept third quest -> enters 'quest_active' with random opportunity delay in [10, 20]
         acc = respond_to_quest_proposal(db, accept=True, llm_config=cfg, rng=rng)
         self.assertEqual(acc["decision"], "accepted")
         m_act = acc["state"]["mission"]["current"]
         self.assertEqual(m_act["status"], "quest_active")
         opp_delay = m_act["turns_until_opportunity"]
-        self.assertIn(opp_delay, (2, 3, 4, 5))
+        self.assertGreaterEqual(opp_delay, 10)
+        self.assertLessEqual(opp_delay, 20)
         self.assertTrue(any(q3["title"] in line for line in acc["state"]["environment"]["active_quests"]))
 
-        # 6. Explore until completion opportunity arrives
+        # 6. Explore until completion opportunity arrives (with a final trial attached)
         for idx in range(opp_delay):
             last_res = process_exploration_turn(db, "Je cherche des indices pour avancer vers l'objectif.", cfg, rng=rng)
             cur = last_res["state"]["mission"]["current"]
@@ -938,6 +941,7 @@ class TestFractardomCore(unittest.TestCase):
             else:
                 self.assertEqual(cur["status"], "opportunity_ready")
                 self.assertEqual(last_res["mission_event"]["type"], "opportunity_ready")
+                self.assertIn(cur["quest"]["trial"]["type"], ("boss_combat", "riddle", "dilemma", "gauntlet"))
 
         # 7. Defer once -> returns to 'quest_active' briefly, then opportunity reappears
         deferred = attempt_quest_completion(db, approach="defer", llm_config=cfg, rng=rng)
@@ -948,17 +952,34 @@ class TestFractardomCore(unittest.TestCase):
             last_res = process_exploration_turn(db, "Je me prépare avant de revenir vers l'objectif.", cfg, rng=rng)
         self.assertEqual(last_res["state"]["mission"]["current"]["status"], "opportunity_ready")  # type: ignore[index]
 
-        # 8. Complete via 'seize' (forcing a high roll so the skill check succeeds directly)
+        # 8. Complete via boss fight override ('fight') and defeat the boss -> mission completes!
         xp_before = db.get_player()["xp"]  # type: ignore[index]
         gold_before = db.get_player()["gold"]  # type: ignore[index]
-        with patch("fractardom.rules.roll_d20", return_value={"roll": 18, "all_rolls": [18], "mode": "normal", "is_crit": False, "is_fumble": False}):
-            comp = attempt_quest_completion(db, approach="seize", llm_config=cfg, rng=rng)
-        self.assertEqual(comp["outcome"], "completed")
-        self.assertEqual(comp["state"]["meta"]["mode"], "mission_complete")
-        self.assertEqual(comp["state"]["mission"]["current"]["status"], "completed")
-        self.assertEqual(comp["state"]["mission"]["completed_count"], 1)
-        self.assertGreater(comp["state"]["player"]["xp"], xp_before)
-        self.assertGreater(comp["state"]["player"]["gold"], gold_before)
+        fight_res = attempt_quest_completion(db, approach="fight", llm_config=cfg, rng=rng)
+        self.assertEqual(fight_res["outcome"], "boss_combat")
+        self.assertEqual(fight_res["state"]["meta"]["mode"], "combat")
+        st = db.get_full_state()
+        assert st["combat"] is not None
+        # Verify the final trial combat is genuinely tougher (boosted Boss HP >= 25)
+        self.assertTrue(any(e["max_hp"] >= 25 for e in st["combat"]["enemies"]))
+        for enemy in st["combat"]["enemies"]:
+            if enemy["is_alive"]:
+                db.update_character(enemy["id"], hp=1)
+        for _ in range(15):
+            st = db.get_full_state()
+            if not st["combat"]:
+                break
+            living = [e for e in st["combat"]["enemies"] if e["is_alive"]]
+            if not living:
+                break
+            process_combat_turn(db, "attack", cfg, target_id=living[0]["id"], rng=rng)
+
+        after_m1 = db.get_full_state()
+        self.assertEqual(after_m1["meta"]["mode"], "mission_complete")
+        self.assertEqual(after_m1["mission"]["current"]["status"], "completed")
+        self.assertEqual(after_m1["mission"]["completed_count"], 1)
+        self.assertGreater(after_m1["player"]["xp"], xp_before)
+        self.assertGreater(after_m1["player"]["gold"], gold_before)
 
         # Cannot keep exploring finished site without departing to a new site
         with self.assertRaises(ValueError):
@@ -972,37 +993,80 @@ class TestFractardomCore(unittest.TestCase):
         val_entry = next(s for s in dep["state"]["mission"]["available_sites"] if s["key"] == "val_rouille")
         self.assertTrue(val_entry["completed"])
 
-        # 10. Test guardian-combat completion path on the second site
-        d_prop = dep["state"]["mission"]["current"]["turns_until_proposal"]
-        for _ in range(d_prop):
-            process_exploration_turn(db, "J'explore les remparts de Fer-Brisé.", cfg, rng=rng)
-        acc2 = respond_to_quest_proposal(db, accept=True, llm_config=cfg, rng=rng)
-        d_opp = acc2["state"]["mission"]["current"]["turns_until_opportunity"]
-        for _ in range(d_opp):
-            process_exploration_turn(db, "Je progresse vers la cible dans la forteresse.", cfg, rng=rng)
-        fight_res = attempt_quest_completion(db, approach="fight", llm_config=cfg, rng=rng)
-        self.assertEqual(fight_res["outcome"], "guardian_combat")
-        self.assertEqual(fight_res["state"]["meta"]["mode"], "combat")
+    def test_mission_final_trials_boss_riddle_dilemma_and_gauntlet(self) -> None:
+        from fractardom.missions import QUEST_TRIALS, SITE_QUEST_TEMPLATES, get_trial_for_quest
 
-        # Defeat the guardian(s) -> mission auto-completes!
-        st = db.get_full_state()
-        assert st["combat"] is not None
-        for enemy in st["combat"]["enemies"]:
-            if enemy["is_alive"]:
-                db.update_character(enemy["id"], hp=1)
-        for _ in range(12):
-            st = db.get_full_state()
-            if not st["combat"]:
-                break
-            living = [e for e in st["combat"]["enemies"] if e["is_alive"]]
-            if not living:
-                break
-            process_combat_turn(db, "attack", cfg, target_id=living[0]["id"], rng=rng)
+        cfg = LLMConfig(provider="offline")
+        rng = random.Random(7)
 
-        final_st = db.get_full_state()
-        self.assertEqual(final_st["meta"]["mode"], "mission_complete")
-        self.assertEqual(final_st["mission"]["current"]["status"], "completed")
-        self.assertEqual(final_st["mission"]["completed_count"], 2)
+        def _setup_opportunity(quest_key: str) -> tuple[GameDatabase, dict]:
+            db, _ = create_campaign(
+                title=f"Trial {quest_key}",
+                player_name="Kaelen",
+                class_key="legionnaire",
+                companion_keys=["aldric"],
+                location_key="val_rouille",
+                llm_provider="offline",
+                saves_dir=self.saves_dir,
+                rng=rng,
+            )
+            q_tmpl = next(q for q in SITE_QUEST_TEMPLATES if q["key"] == quest_key)
+            quest = dict(q_tmpl)
+            quest["trial"] = get_trial_for_quest(quest, rng=rng)
+            m = db.ensure_mission_initialized(rng=rng)
+            db.update_site_mission(m["id"], status="opportunity_ready", quest=quest)
+            return db, quest
+
+        # 1. RIDDLE TRIAL: secret correct_key is never leaked to client; wrong answer triggers trap + combat; right answer completes
+        db_r_bad, _ = _setup_opportunity("val_rouille_aqueduct_relic")
+        client_trial = db_r_bad.get_mission_state()["current"]["quest"]["trial"]
+        self.assertNotIn("correct_key", client_trial)
+        self.assertEqual(client_trial["type"], "riddle")
+        hp_before = db_r_bad.get_player()["hp"]  # type: ignore[index]
+        wrong_res = attempt_quest_completion(db_r_bad, approach="trial", choice_key="pluie", llm_config=cfg, rng=rng)
+        self.assertEqual(wrong_res["outcome"], "riddle_failed_combat")
+        self.assertEqual(wrong_res["state"]["meta"]["mode"], "combat")
+        self.assertLess(wrong_res["state"]["player"]["hp"], hp_before)
+
+        db_r_ok, _ = _setup_opportunity("val_rouille_aqueduct_relic")
+        ok_res = attempt_quest_completion(db_r_ok, approach="trial", choice_key="rouille", llm_config=cfg, rng=rng)
+        self.assertEqual(ok_res["outcome"], "completed")
+        self.assertEqual(ok_res["state"]["meta"]["mode"], "mission_complete")
+        self.assertTrue(ok_res["trial_result"]["solved"])
+
+        # 2. DILEMMA TRIAL: ruthless choice grants gold & drops loyalty; boss choice triggers boss combat
+        db_d, _ = _setup_opportunity("val_rouille_governor_seal")
+        aldric_loy_before = db_d.get_companions()[0]["loyalty"]
+        gold_before = db_d.get_player()["gold"]  # type: ignore[index]
+        dil_res = attempt_quest_completion(db_d, approach="trial", choice_key="seize_ruthless", llm_config=cfg, rng=rng)
+        self.assertEqual(dil_res["outcome"], "completed")
+        self.assertEqual(dil_res["state"]["meta"]["mode"], "mission_complete")
+        self.assertLess(dil_res["state"]["companions"][0]["loyalty"], aldric_loy_before)
+        self.assertGreater(dil_res["state"]["player"]["gold"], gold_before + 30)
+
+        # 3. GAUNTLET TRIAL: high-DC check (DD 13) completes on success and triggers trap + guardians on failure
+        db_g_fail, _ = _setup_opportunity("fer_brise_sealed_armory")
+        with patch("fractardom.rules.roll_d20", return_value={"roll": 2, "all_rolls": [2], "mode": "normal", "is_crit": False, "is_fumble": False}):
+            g_fail = attempt_quest_completion(db_g_fail, approach="trial", choice_key="str_force", llm_config=cfg, rng=rng)
+        self.assertEqual(g_fail["outcome"], "gauntlet_failed_combat")
+        self.assertEqual(g_fail["state"]["meta"]["mode"], "combat")
+
+        db_g_ok, _ = _setup_opportunity("fer_brise_sealed_armory")
+        with patch("fractardom.rules.roll_d20", return_value={"roll": 18, "all_rolls": [18], "mode": "normal", "is_crit": False, "is_fumble": False}):
+            g_ok = attempt_quest_completion(db_g_ok, approach="trial", choice_key="str_force", llm_config=cfg, rng=rng)
+        self.assertEqual(g_ok["outcome"], "completed")
+        self.assertEqual(g_ok["state"]["meta"]["mode"], "mission_complete")
+
+        # 4. BOSS COMBAT TRIAL: spawns tough Boss + escort
+        db_b, _ = _setup_opportunity("val_rouille_orc_totem")
+        b_res = attempt_quest_completion(db_b, approach="trial", llm_config=cfg, rng=rng)
+        self.assertEqual(b_res["outcome"], "boss_combat")
+        self.assertEqual(b_res["state"]["meta"]["mode"], "combat")
+        self.assertGreaterEqual(len(b_res["state"]["combat"]["enemies"]), 3)
+        self.assertTrue(any("Boss" in e["name"] for e in b_res["state"]["combat"]["enemies"]))
+        # Sanity: every quest template in catalog has a defined final trial
+        for q in SITE_QUEST_TEMPLATES:
+            self.assertIn(q["key"], QUEST_TRIALS)
 
 
 class _DummyServer:
@@ -1275,12 +1339,37 @@ class TestFractardomHTTPAPI(unittest.TestCase):
             state = step["state"]
         self.assertEqual(state["mission"]["current"]["status"], "opportunity_ready")
 
-        # Complete via HTTP
+        # Complete via HTTP (solve the active trial; if it launches a boss fight, defeat the boss)
+        trial = state["mission"]["current"]["quest"]["trial"]
+        self.assertIn(trial["type"], ("boss_combat", "riddle", "dilemma", "gauntlet"))
+        payload = {"approach": "fight"}
+        if trial["type"] == "dilemma":
+            payload = {"approach": "trial", "choice_key": trial["choices"][0]["key"]}
+        elif trial["type"] == "gauntlet":
+            payload = {"approach": "trial", "choice_key": trial["options"][0]["key"]}
+
         with patch("fractardom.rules.roll_d20", return_value={"roll": 19, "all_rolls": [19], "mode": "normal", "is_crit": False, "is_fumble": False}):
-            st_code, comp = self._req("POST", f"/api/games/{game_id}/mission/complete", {"approach": "seize"})
+            st_code, comp = self._req("POST", f"/api/games/{game_id}/mission/complete", payload)
         self.assertEqual(st_code, 200)
-        self.assertEqual(comp["outcome"], "completed")
-        self.assertEqual(comp["state"]["meta"]["mode"], "mission_complete")
+        if comp["outcome"] != "completed":
+            # Boss combat path: defeat enemies to finish mission
+            db = get_game_db(game_id, self.saves_dir)
+            assert db is not None
+            for enemy in comp["state"]["combat"]["enemies"]:
+                if enemy["is_alive"]:
+                    db.update_character(enemy["id"], hp=1)
+            for _ in range(15):
+                st = db.get_full_state()
+                if not st["combat"]:
+                    break
+                living = [e for e in st["combat"]["enemies"] if e["is_alive"]]
+                if not living:
+                    break
+                self._req("POST", f"/api/games/{game_id}/combat", {"action_type": "attack", "target_id": living[0]["id"]})
+            _, reloaded = self._req("GET", f"/api/games/{game_id}")
+            self.assertEqual(reloaded["state"]["meta"]["mode"], "mission_complete")
+        else:
+            self.assertEqual(comp["state"]["meta"]["mode"], "mission_complete")
 
         # Depart to a new site via HTTP
         st_code, dep = self._req("POST", f"/api/games/{game_id}/mission/depart", {"site_key": "marbre_blanc"})

@@ -1056,6 +1056,68 @@ body {
   font-family: var(--font-mono);
 }
 
+.trial-prompt-box {
+  background: rgba(10, 12, 18, 0.72);
+  border-left: 3px solid var(--gold);
+  border-radius: 0 7px 7px 0;
+  padding: 8px 11px;
+  font-family: var(--font-serif);
+  font-size: 13px;
+  line-height: 1.5;
+  color: #f1e8d2;
+}
+
+.trial-preview {
+  font-size: 12px;
+  color: #ffb3b3;
+}
+
+.trial-choices-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 2px;
+}
+
+.trial-dilemma-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 7px;
+  margin-top: 2px;
+}
+
+.trial-dilemma-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-gold);
+  background: rgba(16, 19, 28, 0.85);
+  color: var(--text-main);
+  text-align: left;
+  cursor: pointer;
+  transition: 0.15s ease;
+  font-family: inherit;
+}
+
+.trial-dilemma-btn:hover:not(:disabled) {
+  border-color: var(--gold);
+  background: var(--gold-soft);
+  transform: translateY(-1px);
+}
+
+.trial-dilemma-btn strong {
+  font-size: 12.5px;
+  color: #f5ebd4;
+}
+
+.trial-dilemma-btn span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .mission-complete-dock {
   border-top: 2px solid var(--emerald);
   padding: 18px 16px;

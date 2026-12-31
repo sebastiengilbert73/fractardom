@@ -12,6 +12,7 @@ from .db import DEFAULT_SAVES_DIR, GameDatabase, parse_int, sanitize_game_id
 from .llm import LLMConfig, LLMError, chat_completion, extract_json_object
 from .missions import (
     get_site_template,
+    get_trial_for_quest,
     pick_quest_for_site,
     roll_opportunity_delay,
     roll_proposal_delay,
@@ -24,6 +25,7 @@ from .rules import (
     resolve_out_of_combat_heal_ability,
     resolve_player_combat_turn,
     resolve_skill_check,
+    roll_dice,
     start_combat,
 )
 from .world import (
@@ -1081,19 +1083,26 @@ def _advance_mission_on_exploration_turn(
         target = max(1, int(mission.get("turns_until_opportunity", 3)))
         quest = mission.get("quest") or {}
         if turns_since >= target:
+            quest = dict(quest)
+            if not quest.get("trial"):
+                quest["trial"] = get_trial_for_quest(quest, rng=rng)
+            trial = quest.get("trial") or {}
             db.update_site_mission(
                 mission["id"],
                 status="opportunity_ready",
                 turns_in_site=turns_in_site,
                 turns_since_event=0,
                 opportunity_turn=turn_number,
+                quest=quest,
             )
             directive = (
-                f"OPPORTUNITÉ DÉCISIVE DE COMPLÉTER LA QUÊTE CE TOUR : "
+                f"OPPORTUNITÉ DÉCISIVE & ÉPREUVE FINALE DE MISSION CE TOUR : "
                 f"Pour la quête « {quest.get('title', '')} » (Objectif : {quest.get('objective', '')}), "
                 f"le joueur atteint enfin l'opportunité de conclure la mission ! "
                 f"Situation : {quest.get('opportunity_hook', '')} "
-                f"Décris cette découverte de manière dramatique et laisse le joueur saisir l'opportunité (ne déclenche PAS de combat automatique)."
+                f"Épreuve finale à relever ({trial.get('badge', 'Épreuve finale')} — {trial.get('title', '')}) : "
+                f"{trial.get('prompt', '')} "
+                f"Décris cette découverte et cette épreuve de manière dramatique et laisse le joueur choisir comment la relever (ne déclenche PAS de combat automatique)."
             )
             return {"type": "opportunity_ready", "quest": quest}, directive
 
@@ -1326,12 +1335,15 @@ def _complete_site_mission(
     turn_number: int,
     llm_config: LLMConfig,
     resolution_note: str = "",
+    bonus_xp: int = 0,
+    bonus_gold: int = 0,
+    bonus_loyalty: int = 0,
     rng: random.Random | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Finalize a site's quest objective, grant D&D rewards, and mark the site mission complete."""
     quest = mission.get("quest") or {}
-    reward_xp = int(quest.get("reward_xp", 180))
-    reward_gold = int(quest.get("reward_gold", 45))
+    reward_xp = int(quest.get("reward_xp", 180)) + max(0, int(bonus_xp))
+    reward_gold = max(0, int(quest.get("reward_gold", 45)) + int(bonus_gold))
     reward_item_spec = quest.get("reward_item")
 
     player = db.get_player()
@@ -1352,12 +1364,13 @@ def _complete_site_mission(
             added = db.add_item(player["id"], dict(reward_item_spec))
             added_item_name = added["name"]
 
+    loyalty_gain = 5 + int(bonus_loyalty)
     for comp in companions:
         if comp.get("is_alive"):
             db.update_character(
                 comp["id"],
                 xp=int(comp["xp"]) + reward_xp,
-                loyalty=min(100, int(comp["loyalty"]) + 5),
+                loyalty=max(0, min(100, int(comp["loyalty"]) + loyalty_gain)),
             )
             lu = check_level_up(db, comp["id"])
             if lu:
@@ -1536,19 +1549,26 @@ def respond_to_quest_proposal(
 def attempt_quest_completion(
     db: GameDatabase,
     *,
-    approach: str = "seize",
+    approach: str = "trial",
+    choice_key: str = "",
     llm_config: LLMConfig,
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
-    """Resolve a ready quest completion opportunity ('seize', 'fight', or 'defer')."""
+    """Resolve the climax final trial ('boss_combat', 'riddle', 'dilemma', 'gauntlet') before mission completion."""
     if db.get_active_combat():
         raise ValueError("Un combat est déjà en cours.")
     mission = db.ensure_mission_initialized(rng=rng)
     if mission.get("status") != "opportunity_ready":
         raise ValueError("Aucune opportunité de complétion de quête n'est disponible pour le moment.")
 
-    quest = mission.get("quest") or {}
-    clean_approach = (approach or "seize").lower().strip()
+    quest = dict(mission.get("quest") or {})
+    trial = get_trial_for_quest(quest, rng=rng)
+    if not quest.get("trial"):
+        quest["trial"] = trial
+        db.update_site_mission(mission["id"], quest=quest)
+
+    clean_approach = (approach or "trial").lower().strip()
+    clean_choice = (choice_key or "").strip()
 
     if clean_approach == "defer":
         retry_delay = roll_retry_opportunity_delay(rng=rng)
@@ -1564,7 +1584,7 @@ def attempt_quest_completion(
             entry_type="system",
             actor_name="Mission Reportée",
             content=(
-                f"⏳ Vous choisissez de ne pas agir tout de suite pour « {quest.get('title', '')} ». "
+                f"⏳ Vous choisissez de ne pas affronter l'épreuve de « {quest.get('title', '')} » tout de suite. "
                 f"Une nouvelle opportunité se présentera au fil de votre exploration."
             ),
             mechanical_data={"mission_event": "opportunity_deferred"},
@@ -1576,11 +1596,32 @@ def attempt_quest_completion(
     companions = [c for c in db.get_companions(only_in_party=True) if c.get("is_alive")]
     warning: str | None = None
 
-    def _launch_guardian_combat(reason_text: str) -> dict[str, Any]:
+    def _apply_safe_hp_cost(char: dict[str, Any], loss: int) -> int:
+        if loss <= 0:
+            return 0
+        hp_before = int(char["hp"])
+        hp_after = max(1, hp_before - loss)
+        actual = hp_before - hp_after
+        if actual > 0:
+            db.update_character(char["id"], hp=hp_after)
+        return actual
+
+    def _launch_trial_combat(
+        enemies_spec: list[Any],
+        reason_text: str,
+        *,
+        bonus_xp: int = 0,
+        bonus_loyalty: int = 0,
+        outcome_label: str = "boss_combat",
+    ) -> dict[str, Any]:
         nonlocal warning
-        enemies = list(quest.get("guardian_enemies") or ["orc_marauder"])
-        db.update_site_mission(mission["id"], awaiting_guardian_combat=True)
-        started = start_combat(db, enemies, turn_number=turn_number, rng=rng)
+        updated_q = dict(quest)
+        updated_q["pending_trial_bonus"] = {
+            "bonus_xp": int(bonus_xp),
+            "bonus_loyalty": int(bonus_loyalty),
+        }
+        db.update_site_mission(mission["id"], awaiting_guardian_combat=True, quest=updated_q)
+        started = start_combat(db, enemies_spec or ["orc_marauder"], turn_number=turn_number, rng=rng)
         init_str = " → ".join(
             f"{e['name']} ({e['initiative']})" for e in started["initiative_order"]
         )
@@ -1588,10 +1629,10 @@ def attempt_quest_completion(
         db.add_history(
             turn_number=turn_number,
             entry_type="combat_mechanics",
-            actor_name="Gardien de Mission",
+            actor_name="Épreuve Finale — Boss",
             content=(
                 f"⚔️ {reason_text} ({enemy_names}) ! "
-                f"Vainquez-les pour accomplir la quête « {quest.get('title', '')} » ! Initiative : {init_str}"
+                f"Triomphez de cet affrontement majeur pour accomplir « {quest.get('title', '')} » ! Initiative : {init_str}"
             ),
             mechanical_data={
                 "initiative_order": started["initiative_order"],
@@ -1612,8 +1653,8 @@ def attempt_quest_completion(
             warning = warning or warn2
         else:
             narr = (
-                f"{reason_text} **{enemy_names}** surgit devant l'objectif de « {quest.get('title', '')} » — "
-                f"éliminez cette dernière menace pour mener la mission à bien !"
+                f"{reason_text} **{enemy_names}** se dresse devant l'objectif de « {quest.get('title', '')} » — "
+                f"éliminez cette menace redoutable pour mener la mission à bien !"
             )
         db.add_history(
             turn_number=turn_number,
@@ -1621,35 +1662,229 @@ def attempt_quest_completion(
             actor_name="Maître du Jeu",
             content=narr,
         )
-        return {"state": db.get_full_state(), "outcome": "guardian_combat", "warning": warning}
+        return {"state": db.get_full_state(), "outcome": outcome_label, "warning": warning}
 
+    def _default_hard_enemies() -> list[Any]:
+        if trial.get("enemies"):
+            return list(trial["enemies"])
+        if trial.get("fallback_enemies"):
+            return list(trial["fallback_enemies"])
+        for ch in trial.get("choices") or []:
+            eff = ch.get("effect") or {}
+            if eff.get("enemies"):
+                return list(eff["enemies"])
+        base = list(quest.get("guardian_enemies") or ["orc_marauder"])
+        lead = base[0] if isinstance(base[0], str) else "orc_marauder"
+        return [
+            {"key": lead, "name": "Gardien d'Élite (Boss)", "hp": 26, "ac": 14},
+            *(base[1:] or ["ruin_scavenger"]),
+        ]
+
+    # Explicit combat override (available on riddles/gauntlets/boss fights)
     if clean_approach == "fight":
         db.add_history(
             turn_number=turn_number,
             entry_type="player_action",
             actor_name=player["name"] if player else "Joueur",
-            content=f"J'engage le combat contre les gardiens pour accomplir « {quest.get('title', '')} ».",
+            content=f"J'engage le combat final pour accomplir « {quest.get('title', '')} ».",
         )
-        return _launch_guardian_combat("Vous lancez l'assaut final pour sécuriser l'objectif")
+        return _launch_trial_combat(
+            _default_hard_enemies(),
+            "Épreuve finale par les armes !",
+            bonus_xp=int(trial.get("bonus_xp", 60)),
+            outcome_label="boss_combat",
+        )
 
-    # Default: "seize" -> D&D skill check (with companion proficiency aid); success completes mission, failure triggers guardian combat
+    trial_type = str(trial.get("type") or "boss_combat")
+
+    # 1. BOSS COMBAT TRIAL (harder-than-average climax fight required)
+    if trial_type == "boss_combat":
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="player_action",
+            actor_name=player["name"] if player else "Joueur",
+            content=f"Je relève le combat de boss — {trial.get('title', quest.get('title', ''))}",
+        )
+        return _launch_trial_combat(
+            _default_hard_enemies(),
+            f"Épreuve finale — {trial.get('title', 'Combat de Boss')}",
+            bonus_xp=int(trial.get("bonus_xp", 60)),
+            outcome_label="boss_combat",
+        )
+
+    # 2. RIDDLE TRIAL (solve ancient enigma; wrong answer triggers trap + tough guardian combat)
+    if trial_type == "riddle":
+        choices = list(trial.get("choices") or [])
+        chosen_opt = next((c for c in choices if c.get("key") == clean_choice), None)
+        if not chosen_opt:
+            raise ValueError("Choisissez une réponse à l'énigme pour relever l'épreuve.")
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="player_action",
+            actor_name=player["name"] if player else "Joueur",
+            content=f"Réponse à l'énigme ({trial.get('title', '')}) : « {chosen_opt['label']} »",
+        )
+        if chosen_opt["key"] == trial.get("correct_key"):
+            bonus_xp = int(trial.get("bonus_xp", 50))
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="system",
+                actor_name="Énigme Résolue",
+                content=(
+                    f"🧩 **Bonne réponse : « {chosen_opt['label']} » !** "
+                    f"Le sceau ancien cède dans un cliquetis solennel (+{bonus_xp} XP bonus d'ingéniosité)."
+                ),
+                mechanical_data={"trial_type": "riddle", "solved": True, "choice": chosen_opt["key"]},
+            )
+            comp_res, warn = _complete_site_mission(
+                db,
+                mission,
+                turn_number,
+                llm_config,
+                resolution_note=f"Énigme ancienne résolue du premier coup (« {chosen_opt['label']} »).",
+                bonus_xp=bonus_xp,
+                rng=rng,
+            )
+            return {
+                "state": db.get_full_state(),
+                "outcome": "completed",
+                "trial_result": {"type": "riddle", "solved": True},
+                "mission_result": comp_res,
+                "warning": warn,
+            }
+
+        # Wrong answer -> trap damage + tough guardian combat!
+        trap_roll = roll_dice(str(trial.get("trap_damage_dice") or "1d6"), rng=rng)
+        hp_lost = _apply_safe_hp_cost(player, trap_roll["total"]) if player else 0
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="system",
+            actor_name="Piège de l'Énigme",
+            content=(
+                f"💥 **Mauvaise réponse (« {chosen_opt['label']} ») !** "
+                f"Une décharge du sceau vous inflige {hp_lost} PV de dégâts ({trap_roll['expression']}) "
+                f"et réveille les gardiens de l'objectif !"
+            ),
+            mechanical_data={"trial_type": "riddle", "solved": False, "trap_damage": hp_lost},
+        )
+        res = _launch_trial_combat(
+            _default_hard_enemies(),
+            "L'échec à l'énigme réveille les gardiens d'élite",
+            bonus_xp=30,
+            outcome_label="riddle_failed_combat",
+        )
+        res["trial_result"] = {"type": "riddle", "solved": False, "trap_damage": hp_lost}
+        return res
+
+    # 3. HARD DILEMMA TRIAL (real mechanical trade-offs: HP, gold, companion loyalty, or boss fight)
+    if trial_type == "dilemma":
+        choices = list(trial.get("choices") or [])
+        chosen_opt = next((c for c in choices if c.get("key") == clean_choice), None)
+        if not chosen_opt:
+            raise ValueError("Sélectionnez une décision pour résoudre ce dilemme.")
+        effect = chosen_opt.get("effect") or {}
+        if effect.get("kind") == "boss_combat":
+            db.add_history(
+                turn_number=turn_number,
+                entry_type="player_action",
+                actor_name=player["name"] if player else "Joueur",
+                content=f"Décision finale : {chosen_opt['label']}",
+            )
+            return _launch_trial_combat(
+                list(effect.get("enemies") or _default_hard_enemies()),
+                f"Vous refusez tout compromis ({chosen_opt['label']})",
+                bonus_xp=int(effect.get("bonus_xp", 70)),
+                bonus_loyalty=int(effect.get("bonus_loyalty", 10)),
+                outcome_label="boss_combat",
+            )
+
+        gold_delta = int(effect.get("gold_delta", 0))
+        if gold_delta < 0 and player and int(player["gold"]) < abs(gold_delta):
+            raise ValueError(
+                f"Vous n'avez pas assez d'or ({player['gold']} po disponibles, {abs(gold_delta)} po requis). Choisissez une autre option."
+            )
+
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="player_action",
+            actor_name=player["name"] if player else "Joueur",
+            content=f"Décision finale : {chosen_opt['label']}",
+        )
+
+        consequences: list[str] = []
+        if player and int(effect.get("player_hp_delta", 0)) < 0:
+            lost = _apply_safe_hp_cost(player, abs(int(effect["player_hp_delta"])))
+            consequences.append(f"{player['name']} -{lost} PV")
+        if int(effect.get("party_hp_delta", 0)) < 0:
+            cost = abs(int(effect["party_hp_delta"]))
+            if player:
+                _apply_safe_hp_cost(player, cost)
+            for c in companions:
+                _apply_safe_hp_cost(c, cost)
+            consequences.append(f"Groupe -{cost} PV")
+        if gold_delta != 0 and player:
+            new_gold = max(0, int(player["gold"]) + gold_delta)
+            db.update_character(player["id"], gold=new_gold)
+            consequences.append(f"{gold_delta:+d} po")
+
+        loyalty_delta = int(effect.get("loyalty_delta", 0))
+        if loyalty_delta != 0:
+            for c in companions:
+                db.update_character(c["id"], loyalty=max(0, min(100, int(c["loyalty"]) + loyalty_delta)))
+            consequences.append(f"Loyauté compagnons {loyalty_delta:+d}")
+
+        db.add_history(
+            turn_number=turn_number,
+            entry_type="system",
+            actor_name="Décision Difficile",
+            content=(
+                f"⚖️ **{chosen_opt['label']}** — "
+                f"{effect.get('resolution', '')}"
+                + (f" ({' • '.join(consequences)})" if consequences else "")
+            ),
+            mechanical_data={"trial_type": "dilemma", "choice": chosen_opt["key"], "consequences": consequences},
+        )
+        # Skip the default +5 loyalty bump when the player chose a ruthless negative-loyalty option
+        extra_loyalty = -5 if loyalty_delta < 0 else 0
+        comp_res, warn = _complete_site_mission(
+            db,
+            mission,
+            turn_number,
+            llm_config,
+            resolution_note=str(effect.get("resolution") or chosen_opt["label"]),
+            bonus_loyalty=extra_loyalty,
+            rng=rng,
+        )
+        return {
+            "state": db.get_full_state(),
+            "outcome": "completed",
+            "trial_result": {"type": "dilemma", "choice": chosen_opt["key"], "consequences": consequences},
+            "mission_result": comp_res,
+            "warning": warn,
+        }
+
+    # 4. GAUNTLET TRIAL (high-DC multi-stat tactical challenge; failure triggers trap + tough guardian combat)
+    options = list(trial.get("options") or [])
+    chosen_opt = next((o for o in options if o.get("key") == clean_choice), options[0] if options else None)
+    stat = str((chosen_opt or {}).get("stat") or quest.get("check_stat") or "wis")
+    dc = int((chosen_opt or {}).get("dc") or max(13, int(quest.get("check_dc", 13))))
+    opt_label = str((chosen_opt or {}).get("label") or quest.get("complete_action_label") or "Relever l'épreuve")
+
     db.add_history(
         turn_number=turn_number,
         entry_type="player_action",
         actor_name=player["name"] if player else "Joueur",
-        content=f"{quest.get('complete_action_label', 'Accomplir la quête')} — {quest.get('title', '')}",
+        content=f"{opt_label} — {quest.get('title', '')}",
     )
-    stat = str(quest.get("check_stat") or "wis")
-    dc = int(quest.get("check_dc", 11))
     assert player is not None
     check = resolve_skill_check(player, stat, dc, proficient=bool(companions), rng=rng)
     outcome_lbl = "RÉUSSITE" if check["success"] else "ÉCHEC"
     db.add_history(
         turn_number=turn_number,
         entry_type="system",
-        actor_name="Test de Mission",
+        actor_name="Épreuve Finale",
         content=(
-            f"🎲 Test de {check['stat']} ({quest.get('title', 'Objectif')}) : "
+            f"🎲 {opt_label} (Test de {check['stat']}) : "
             f"1d20({check['d20']}) {check['modifier']:+d} = {check['total']} vs DD {check['dc']} → {outcome_lbl}"
         ),
         mechanical_data=check,
@@ -1661,22 +1896,40 @@ def attempt_quest_completion(
             mission,
             turn_number,
             llm_config,
-            resolution_note=f"Test de {check['stat']} réussi ({check['total']} vs DD {check['dc']}).",
+            resolution_note=f"Épreuve périlleuse réussie ({opt_label}, {check['total']} vs DD {check['dc']}).",
+            bonus_xp=40,
             rng=rng,
         )
         return {
             "state": db.get_full_state(),
             "outcome": "completed",
             "skill_check": check,
+            "trial_result": {"type": "gauntlet", "success": True},
             "mission_result": comp_res,
             "warning": warn,
         }
 
-    # Check failed -> alert guardian(s); defeating them immediately finishes the mission!
-    res = _launch_guardian_combat(
-        f"Votre tentative ({check['total']} vs DD {check['dc']}) alerte les gardiens de l'objectif"
+    # Gauntlet check failed -> trap damage + tough guardian combat!
+    trap_roll = roll_dice(str(trial.get("trap_damage_dice") or "1d6"), rng=rng)
+    hp_lost = _apply_safe_hp_cost(player, trap_roll["total"])
+    db.add_history(
+        turn_number=turn_number,
+        entry_type="system",
+        actor_name="Piège Déclenché",
+        content=(
+            f"💥 L'épreuve échoue ! Un piège vous inflige {hp_lost} PV de dégâts ({trap_roll['expression']}) "
+            f"et les gardiens d'élite fondent sur vous !"
+        ),
+        mechanical_data={"trial_type": "gauntlet", "success": False, "trap_damage": hp_lost},
+    )
+    res = _launch_trial_combat(
+        _default_hard_enemies(),
+        f"L'échec de l'épreuve ({check['total']} vs DD {check['dc']}) alerte les gardiens d'élite",
+        bonus_xp=30,
+        outcome_label="gauntlet_failed_combat",
     )
     res["skill_check"] = check
+    res["trial_result"] = {"type": "gauntlet", "success": False, "trap_damage": hp_lost}
     return res
 
 
@@ -1858,12 +2111,15 @@ def process_combat_turn(
     active_mission = db.get_active_mission()
     if active_mission and active_mission.get("awaiting_guardian_combat"):
         if status == "victory":
+            pending_bonus = (active_mission.get("quest") or {}).get("pending_trial_bonus") or {}
             mission_result, m_warn = _complete_site_mission(
                 db,
                 active_mission,
                 turn_number,
                 llm_config,
-                resolution_note="Les gardiens de l'objectif ont été vaincus au combat.",
+                resolution_note="Les gardiens de l'épreuve finale ont été vaincus au combat.",
+                bonus_xp=int(pending_bonus.get("bonus_xp", 0)),
+                bonus_loyalty=int(pending_bonus.get("bonus_loyalty", 0)),
                 rng=rng,
             )
             warning = warning or m_warn

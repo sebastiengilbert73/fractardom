@@ -820,29 +820,96 @@ function renderMissionBanner(st) {
   }
 
   if (mission.status === "opportunity_ready" && q.title) {
-    const statLbl = String(q.check_stat || "wis").toUpperCase();
-    const dc = Number(q.check_dc || 11);
-    const actLbl = q.complete_action_label || "🏆 Accomplir l'objectif";
+    const trial = q.trial || {};
+    const ttype = trial.type || "boss_combat";
+    const badge = trial.badge || "✨ ÉPREUVE FINALE";
+    const trialTitle = trial.title ? ` — ${trial.title}` : "";
+    const promptHtml = trial.prompt
+      ? `<div class="trial-prompt-box">${formatNarrative(trial.prompt)}</div>`
+      : "";
+
+    let actionsHtml = "";
+    if (ttype === "boss_combat") {
+      const preview = trial.enemies_preview
+        ? `<div class="trial-preview">⚔️ <strong>Adversaires :</strong> ${escapeHtml(trial.enemies_preview)}</div>`
+        : "";
+      actionsHtml = `
+        ${preview}
+        <div class="mission-banner-foot">
+          <span class="muted" style="font-size:12px">🎯 ${escapeHtml(q.objective || "")}</span>
+          <div class="btn-group">
+            <button type="button" class="btn btn-xs btn-danger" data-trial-approach="trial" ${appState.busy ? "disabled" : ""}>⚔️ Relever le combat de boss</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-trial-approach="defer" ${appState.busy ? "disabled" : ""}>⏳ Différer</button>
+          </div>
+        </div>`;
+    } else if (ttype === "riddle") {
+      const choicesHtml = (trial.choices || [])
+        .map(
+          (ch) =>
+            `<button type="button" class="btn btn-xs btn-gold" data-trial-approach="trial" data-trial-choice="${escapeHtml(ch.key)}" ${appState.busy ? "disabled" : ""}>🧩 ${escapeHtml(ch.label)}</button>`
+        )
+        .join("");
+      actionsHtml = `
+        <div class="trial-choices-row">${choicesHtml}</div>
+        <div class="mission-banner-foot">
+          <span class="muted" style="font-size:11.5px">⚠️ Une mauvaise réponse déclenche le piège et réveille les gardiens d'élite.</span>
+          <div class="btn-group">
+            <button type="button" class="btn btn-xs btn-danger-soft" data-trial-approach="fight" ${appState.busy ? "disabled" : ""}>⚔️ Forcer par les armes</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-trial-approach="defer" ${appState.busy ? "disabled" : ""}>⏳ Différer</button>
+          </div>
+        </div>`;
+    } else if (ttype === "dilemma") {
+      const cardsHtml = (trial.choices || [])
+        .map(
+          (ch) => `
+            <button type="button" class="trial-dilemma-btn" data-trial-approach="trial" data-trial-choice="${escapeHtml(ch.key)}" ${appState.busy ? "disabled" : ""}>
+              <strong>${escapeHtml(ch.label)}</strong>
+              <span>${escapeHtml(ch.hint || "")}</span>
+            </button>`
+        )
+        .join("");
+      actionsHtml = `
+        <div class="trial-dilemma-grid">${cardsHtml}</div>
+        <div class="mission-banner-foot">
+          <span class="muted" style="font-size:11.5px">🎯 ${escapeHtml(q.objective || "")}</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-trial-approach="defer" ${appState.busy ? "disabled" : ""}>⏳ Différer</button>
+        </div>`;
+    } else {
+      // gauntlet
+      const optsHtml = (trial.options || [])
+        .map(
+          (opt) =>
+            `<button type="button" class="btn btn-xs btn-primary" data-trial-approach="trial" data-trial-choice="${escapeHtml(opt.key)}" ${appState.busy ? "disabled" : ""}>${escapeHtml(opt.label)} (${String(opt.stat || "wis").toUpperCase()} DD ${Number(opt.dc || 13)})</button>`
+        )
+        .join("");
+      actionsHtml = `
+        <div class="trial-choices-row">${optsHtml}</div>
+        <div class="mission-banner-foot">
+          <span class="muted" style="font-size:11.5px">⚠️ Un échec déclenche un piège et le combat contre les gardiens d'élite.</span>
+          <div class="btn-group">
+            <button type="button" class="btn btn-xs btn-danger-soft" data-trial-approach="fight" ${appState.busy ? "disabled" : ""}>⚔️ Combattre les gardiens</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-trial-approach="defer" ${appState.busy ? "disabled" : ""}>⏳ Différer</button>
+          </div>
+        </div>`;
+    }
+
     banner.className = "mission-banner opportunity";
     banner.innerHTML = `
       <div class="mission-banner-head">
         <div>
-          <span class="mission-tag opportunity">OPPORTUNITÉ DE COMPLÉTER LA QUÊTE</span>
-          <h4>${escapeHtml(q.icon || "🏆")} ${escapeHtml(q.title)}</h4>
+          <span class="mission-tag opportunity">${escapeHtml(badge)}</span>
+          <h4>${escapeHtml(q.icon || "🏆")} ${escapeHtml(q.title)}${escapeHtml(trialTitle)}</h4>
         </div>
       </div>
       <p class="mission-banner-desc">${escapeHtml(q.opportunity_hook || "")}</p>
-      <div class="mission-banner-foot">
-        <span class="muted" style="font-size:12px">🎯 ${escapeHtml(q.objective || "")}</span>
-        <div class="btn-group">
-          <button type="button" class="btn btn-xs btn-primary" id="btn-mission-seize" ${appState.busy ? "disabled" : ""}>${escapeHtml(actLbl)} (${statLbl} DD ${dc})</button>
-          <button type="button" class="btn btn-xs btn-danger-soft" id="btn-mission-fight" ${appState.busy ? "disabled" : ""}>⚔️ Combattre les gardiens</button>
-          <button type="button" class="btn btn-xs btn-ghost" id="btn-mission-defer" ${appState.busy ? "disabled" : ""}>⏳ Différer</button>
-        </div>
-      </div>`;
-    $("btn-mission-seize").addEventListener("click", () => attemptMissionCompletion("seize"));
-    $("btn-mission-fight").addEventListener("click", () => attemptMissionCompletion("fight"));
-    $("btn-mission-defer").addEventListener("click", () => attemptMissionCompletion("defer"));
+      ${promptHtml}
+      ${actionsHtml}`;
+
+    banner.querySelectorAll("[data-trial-approach]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        attemptMissionCompletion(btn.dataset.trialApproach, btn.dataset.trialChoice || "")
+      );
+    });
     return;
   }
 
@@ -1332,19 +1399,19 @@ async function respondToQuest(accept) {
   }
 }
 
-async function attemptMissionCompletion(approach = "seize") {
+async function attemptMissionCompletion(approach = "trial", choiceKey = "") {
   if (!appState.activeGameId || appState.busy) return;
   try {
     const msg =
       approach === "fight"
-        ? "Engagement contre les gardiens de l'objectif..."
+        ? "Engagement contre les gardiens de l'épreuve finale..."
         : approach === "defer"
-        ? "Report de l'opportunité..."
-        : "Tentative d'accomplissement de la quête...";
+        ? "Report de l'épreuve..."
+        : "Résolution de l'épreuve finale de la mission...";
     setLoading(true, msg);
     const data = await api(`/api/games/${encodeURIComponent(appState.activeGameId)}/mission/complete`, {
       method: "POST",
-      body: { approach },
+      body: { approach, choice_key: choiceKey },
     });
     appState.state = data.state;
     showWarning(data.warning || null);
